@@ -12,7 +12,7 @@ from collections import Counter
 
 import pandas as pd
 
-from common import clean
+from common import clean, document_name
 
 try:  # .env is optional
     from dotenv import load_dotenv
@@ -27,12 +27,12 @@ FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemin
 MAX_TRIES = int(os.getenv("GEMINI_MAX_TRIES", "3"))  # attempts per model
 TIMEOUT_MS = int(float(os.getenv("GEMINI_TIMEOUT_SEC", "90")) * 1000)
 BACKOFF = [3, 8, 15]  # seconds to wait before attempt 2, 3, 4
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "7"
 CACHE_DIR = os.getenv("COC_CACHE_DIR", ".cache")
 
 
 def get_api_key():
-    key = os.getenv("GEMINI_API_KEY")
+    key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
     if key:
         return key
     try:  # Google Colab Secrets
@@ -118,16 +118,19 @@ ABSOLUTE RULES
 - Numbers are JSON numbers. Convert European formats: "1.530,61" -> 1530.61 ; "7,5" -> 7.5.
 - All ingredient amounts are PER SINGLE UNIT (one capsule / sachet / tablet). If a value is per daily dose or per package, still report it with basis "per_daily_dose" / "per_package". Use "unknown" if unclear.
 - Standardized / active compounds (e.g. withanolides, fulvic acids, or the "Active" column next to a raw material) are "subs" of their parent ingredient. NEVER list them again as top-level ingredients.
+- One formula row can have SEVERAL entries in its "Active" column (e.g. Cordyceps powder -> polysaccharides, adenosine, mannitol). ALL of them are "subs" of that row's ingredient - never separate actives and never excipients. A later summary table ("Composition", with min/max columns) repeats the same ingredients and subs: it adds min/max, not new ingredients. The top-level amounts (actives + excipients) must add up to the unit weight / TOTAL.
 - Top-level "amount" = the ingredient as formulated per unit (raw material / extract amount in the formula table). "subs" carry the declared active amount or standardization ("std", e.g. "2.5%"). If the actives column repeats the ingredient itself with another amount, still report it as a sub.
 - Active = nutrients, botanicals, functional substances. Excipient = fillers, carriers, flavours, sweeteners, anti-caking agents, capsule shell, etc. Never include packaging. If classification is not clearly supported, put the reason in "review".
-- "min"/"max": only the minimum/maximum amounts printed in the TDS composition table for that same line (active, or sub). Otherwise null.
+- "min"/"max": only the minimum/maximum amounts printed in the TDS composition table for that same line (active, or sub). Otherwise null. NEVER calculate them (no ±20%, no tolerance or percentage applied to the amount).
 - "page": the PAGE number where the ingredient's formula row appears.
 - "nrv_basis": read the footnote / column header that says what the %NRV column is calculated for. "for the daily dose" -> "per_daily_dose"; "per capsule / per sachet / per unit" -> "per_unit"; nothing stated -> "unknown". "nrv_note": that phrase, short and verbatim. Report each "nrv" exactly as printed (do NOT convert it).
 - "daily_dose_units": the number of units per day from the TDS daily dose row (e.g. "Capsulas por día 2" -> 2).
 - "name": the product name only. Ignore stray cells next to it (such as a lone "0").
 - Report contradictions between pages in "conflicts".
 - "micro": microbiological specification lines. Write limits in English like "Not more than 10^6 cfu/g" (use the superscript digit, e.g. 10⁶) or "Should be absent in 25 g". Unit "ufc" means cfu.
-- "heavy_metals": only if the TDS prints limits (e.g. "Not more than 3 ppm"); otherwise null.
+- "qc": quality-control / physical-chemical parameters with their SPECIFICATION exactly as printed (e.g. disintegration time "Capsules (G, G-B, HPMC) < 30 min", capsule size "00 caps- 23,04 ± 0,5 mm", uniformity of mass), and the method code if printed. These are specification limits, NEVER analytical results. Do not repeat the organoleptic or microbiological lines here.
+- "heavy_metals": only if the TDS prints numeric limits (e.g. "Not more than 3 ppm"); otherwise null. A general statement such as "complies with Regulation 2023/915" is NOT a limit -> null. Never use legal or typical default limits.
+- Product fields (storage, shelf life, packaging, organoleptic...): copy the TDS wording (English half); do not add conditions the TDS does not state.
 
 JSON SHAPE (use null for anything missing)
 {"product":{"name":str,"quantity_per_package":number,"dosage_form":str(singular, e.g. "Capsule","Sachet"),"format":str(e.g. "Capsule 00","Powder"),
@@ -141,6 +144,7 @@ JSON SHAPE (use null for anything missing)
   "subs":[{"name":str,"amount":number,"unit":str,"std":str,"min":number,"max":number}],"review":str}],
 "excipients":[{"name":str,"function":str,"amount":number,"unit":str,"basis":str,"page":int,"review":str}],
 "micro":[{"name":str,"limit":str}],
+"qc":[{"parameter":str,"specification":str,"method":str}],
 "conflicts":[{"field":str,"note":str}]}"""
 
 
@@ -208,13 +212,7 @@ def call_llm(prompt_text, progress=None, notify=None):
     from google.genai import types
 
     say = notify or (lambda m: None)
-    client = genai.Client(
-    api_key=key,
-    http_options=types.HttpOptions(
-        timeout=TIMEOUT_MS,
-        api_version="v1beta"
-    )
-    )
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=TIMEOUT_MS, api_version="v1beta"))
     prompt = "TDS CONTENT:\n" + prompt_text
     models = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
     last = None
@@ -323,11 +321,12 @@ def find_evidence(name, hint_page, rows, row_tokens):
 # 4. LLM JSON -> editable tables
 # ----------------------------------------------------------------------------
 
-ACT_COLS = ["row_id", "name", "function", "amount", "unit", "amount_basis", "nrv_percent", "min_amount", "max_amount",
+ACT_COLS = ["row_id", "name", "doc_name", "function", "amount", "unit", "amount_basis", "nrv_percent", "min_amount", "max_amount",
             "page", "source_text", "needs_review", "review_reason"]
-SUB_COLS = ["row_id", "parent", "name", "amount", "unit", "standardization", "min_amount", "max_amount", "page", "source_text"]
-EXC_COLS = ["row_id", "name", "function", "amount", "unit", "amount_basis", "page", "source_text", "needs_review", "review_reason"]
-MICRO_COLS = ["row_id", "name", "limit"]
+SUB_COLS = ["row_id", "parent", "name", "doc_name", "amount", "unit", "standardization", "min_amount", "max_amount", "page", "source_text"]
+EXC_COLS = ["row_id", "name", "doc_name", "function", "amount", "unit", "amount_basis", "page", "source_text", "needs_review", "review_reason"]
+MICRO_COLS = ["row_id", "name", "limit", "page", "source_text"]
+QC_COLS = ["row_id", "parameter", "specification", "method", "page", "source_text"]
 READONLY = ["row_id", "page", "source_text", "needs_review", "review_reason"]
 
 PRODUCT_GROUPS = {
@@ -349,6 +348,7 @@ PRODUCT_GROUPS = {
     "FPS - organoleptic": [("org_description", "Product description"), ("org_size", "Product size"),
                            ("org_color", "Final product color"), ("org_odour", "Odour"), ("org_taste", "Taste")],
     "FPS - heavy metals (only if printed in TDS)": [("lead", "Lead"), ("cadmium", "Cadmium"), ("mercury", "Mercury")],
+    "COA": [("coa_packaging", "Packaging description (COA) - built from the primary packaging fields")],
 }
 PRODUCT_KEYS = [k for g in PRODUCT_GROUPS.values() for k, _ in g]
 
@@ -395,6 +395,8 @@ def to_frames(data, all_pages, strip_formula=True):
         "org_odour": _g(org, "odour"), "org_taste": _g(org, "taste"),
         "lead": _g(hm, "lead"), "cadmium": _g(hm, "cadmium"), "mercury": _g(hm, "mercury"),
     }
+    product["coa_packaging"] = ", ".join(clean(x) for x in (_g(pr, "type"), _g(pr, "material"), _g(pr, "color"),
+                                                             _g(pr, "dimensions")) if clean(x))
     product = {k: clean(product.get(k)) for k in PRODUCT_KEYS}
 
     rows = build_rows(all_pages)
@@ -403,30 +405,93 @@ def to_frames(data, all_pages, strip_formula=True):
     def ev(name, hint):
         return find_evidence(name, hint, rows, row_tokens)
 
-    acts, subs, excs, micro = [], [], [], []
+    acts, subs, excs, micro, qc = [], [], [], [], []
     for i, a in enumerate(data.get("actives") or [], start=1):
         pg, txt = ev(a.get("name"), a.get("page"))
-        acts.append({"row_id": f"A{i}", "name": a.get("name"), "function": a.get("function"), "amount": a.get("amount"),
+        acts.append({"row_id": f"A{i}", "name": a.get("name"), "doc_name": document_name(a.get("name")), "function": a.get("function"), "amount": a.get("amount"),
                      "unit": a.get("unit"), "amount_basis": a.get("basis") or "unknown", "nrv_percent": a.get("nrv"),
                      "min_amount": a.get("min"), "max_amount": a.get("max"), "page": pg, "source_text": txt,
                      "needs_review": bool(a.get("review")), "review_reason": a.get("review")})
         for j, s in enumerate(a.get("subs") or [], start=1):
             spg, stxt = ev(s.get("name"), pg or a.get("page"))
-            subs.append({"row_id": f"S{i}.{j}", "parent": a.get("name"), "name": s.get("name"), "amount": s.get("amount"),
+            subs.append({"row_id": f"S{i}.{j}", "parent": a.get("name"), "name": s.get("name"),
+                         "doc_name": document_name(s.get("name")), "amount": s.get("amount"),
                          "unit": s.get("unit"), "standardization": s.get("std"), "min_amount": s.get("min"),
                          "max_amount": s.get("max"), "page": spg, "source_text": stxt})
     for i, e in enumerate(data.get("excipients") or [], start=1):
         pg, txt = ev(e.get("name"), e.get("page"))
-        excs.append({"row_id": f"E{i}", "name": e.get("name"), "function": e.get("function"), "amount": e.get("amount"),
+        excs.append({"row_id": f"E{i}", "name": e.get("name"), "doc_name": document_name(e.get("name")), "function": e.get("function"), "amount": e.get("amount"),
                      "unit": e.get("unit"), "amount_basis": e.get("basis") or "unknown", "page": pg, "source_text": txt,
                      "needs_review": bool(e.get("review")), "review_reason": e.get("review")})
     for i, m in enumerate(data.get("micro") or [], start=1):
-        micro.append({"row_id": f"M{i}", "name": m.get("name"), "limit": m.get("limit")})
+        pg, txt = ev(m.get("name"), None)
+        micro.append({"row_id": f"M{i}", "name": m.get("name"), "limit": m.get("limit"), "page": pg, "source_text": txt})
+    for i, q in enumerate(data.get("qc") or [], start=1):  # COA quality-control parameters (specifications only)
+        pg, txt = ev(q.get("parameter"), None)
+        qc.append({"row_id": f"Q{i}", "parameter": q.get("parameter"), "specification": q.get("specification"),
+                   "method": q.get("method"), "page": pg, "source_text": txt})
 
     frames = {"actives": pd.DataFrame(acts, columns=ACT_COLS), "subs": pd.DataFrame(subs, columns=SUB_COLS),
-              "excipients": pd.DataFrame(excs, columns=EXC_COLS), "micro": pd.DataFrame(micro, columns=MICRO_COLS)}
-    conflicts = [{"field": c.get("field"), "description": c.get("note")} for c in (data.get("conflicts") or [])]
+              "excipients": pd.DataFrame(excs, columns=EXC_COLS), "micro": pd.DataFrame(micro, columns=MICRO_COLS),
+              "qc": pd.DataFrame(qc, columns=QC_COLS)}
+    conflicts = [conflict(c.get("field"), c.get("note"), "model") for c in (data.get("conflicts") or [])]
     return product, frames, conflicts
+
+
+def conflict(field, description, origin):
+    """A contradiction that must be resolved by the reviewer before anything can be generated.
+    The id depends on the content, so a changed conflict needs a new resolution."""
+    key = f"{origin}|{clean(field)}|{clean(description)}"
+    return {"id": hashlib.sha1(key.encode()).hexdigest()[:10], "field": clean(field), "description": clean(description),
+            "origin": origin}
+
+
+# ----------------------------------------------------------------------------
+# 5. Evidence for product-level fields (found by Python in the PDF, recomputed on the reviewed values)
+# ----------------------------------------------------------------------------
+
+# Derived / internal fields: not expected to be printed verbatim in the TDS.
+NO_EVIDENCE_KEYS = {"display_name", "nrv_basis", "coa_packaging"}  # coa_packaging is built from evidenced fields
+NUMERIC_KEYS = {"quantity", "unit_weight_value", "tolerance", "daily_dose"}
+
+
+def tds_tokens(pages):
+    """Every word token of the TDS (text + tables), for 'is this wording in the TDS?' checks."""
+    toks = set()
+    for _, txt, _ in build_rows(pages):
+        toks |= _tokens(txt)
+    return toks
+
+
+def wording_in_tds(value, corpus_tokens):
+    """Share (0..1) of the value's words that appear in the TDS (small spelling differences tolerated)."""
+    target = _tokens(value)
+    return 1.0 if not target else _overlap(target, corpus_tokens)
+
+
+def product_evidence(product, pages):
+    """{field: {"value", "page", "source_text", "status"}} for every filled product field.
+    status: 'found' (row located), 'number found' (numeric value appears in the TDS), 'not found' (verify manually)."""
+    from common import in_numbers, numbers_in, to_float
+
+    rows = build_rows(pages)
+    row_tokens = [_tokens(r[1]) for r in rows]
+    nums = set()
+    for _, txt, _ in rows:
+        nums |= numbers_in(txt)
+    out = {}
+    for key in PRODUCT_KEYS:
+        val = clean(product.get(key))
+        if not val or key in NO_EVIDENCE_KEYS:
+            continue
+        if key in NUMERIC_KEYS or not _tokens(val):  # numbers, or values without words such as "19.5 g"
+            vals = [to_float(val)] if key in NUMERIC_KEYS else list(numbers_in(val))
+            ok = bool(vals) and all(v is not None and in_numbers(v, nums) for v in vals)
+            out[key] = {"value": val, "page": None, "source_text": None, "status": "number found" if ok else "not found"}
+            continue
+        pg, txt = find_evidence(val, None, rows, row_tokens)
+        out[key] = {"value": val, "page": pg, "source_text": txt, "status": "found" if pg else "not found"}
+    return out
 
 
 def find_reg_footnote(pages):

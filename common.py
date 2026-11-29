@@ -122,6 +122,60 @@ def in_numbers(value, nums):
     return any(math.isclose(value, n, rel_tol=1e-6, abs_tol=1e-9) for n in nums)
 
 
+# ----------------------------------------------------------------------------
+# Ingredient names printed in the documents (deterministic, never adds words: only removes / re-cases)
+# ----------------------------------------------------------------------------
+
+# Supplier internal codes: '(2-CORDYCEPS.7)', '(6-AC.CELULOSA.102)r', '(6-AG.ESTEARATO.MG)', '(Red46/Red46)'.
+# Deliberately narrow so '(2.5%)', '(E-172)', '(5-MTHF)', '(Cel 102)' are never touched.
+_CODE_RE = re.compile(r"\s*\((?:\d+-[A-Z][A-Z0-9]*\.[A-Z0-9.]+|[A-Za-z]+\d+/[A-Za-z]+\d+)\)[a-z]?(?!\w)")
+_FUNCTION_RE = re.compile(r"\s*\((?:[a-z\- ]*agent|sweeteners?|flavou?rings?|preservatives?|colou?rs?|emulsifiers?|"
+                          r"antioxidants?|thickeners?|stabili[sz]ers?|acidity regulators?|humectants?)\)", re.I)
+_MARK_RE = re.compile(r"\s*\(\*+\)")
+# Kept in capitals when a name is re-cased.
+ACRONYMS = {"HPMC", "MSM", "DHA", "EPA", "MCT", "GABA", "NAC", "DNA", "RNA", "ALA", "PQQ", "HMB", "BCAA", "EGCG", "NADH", "ATP",
+            "FOS", "GOS", "CBD", "SAMe", "CMC", "HPC", "PVP", "PEG", "MCC", "USP", "EFSA"}
+
+
+def _sentence_case(s):
+    """'PRIMAVIE (SHILAJIT) 50% FULVIC ACIDS' -> 'Primavie (Shilajit) 50% fulvic acids'. Only when most words are in
+    capitals; words with digits (E460) and short acronyms in mixed names are left alone."""
+    words = re.findall(r"[A-Za-z]{3,}", s)
+    caps = [w for w in words if w.isupper() and w not in ACRONYMS]
+    if len(caps) < 2 or len(caps) * 2 <= len(words):  # only names written mostly in capitals
+        return s
+    out = re.sub(r"\b[A-Z]{3,}\b", lambda m: m.group(0) if m.group(0) in ACRONYMS else m.group(0).lower(), s)
+    out = re.sub(r"(^|\(\s*)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)  # first letter, and after '('
+    return out
+
+
+def document_name(name):
+    """TDS ingredient name -> name printed in the COC / FPS: supplier codes, '(bulking agent)'-style function
+    repeats (the function has its own column) and '(*)' markers removed; ALL-CAPS names put in sentence case."""
+    s = clean(name)
+    s = _CODE_RE.sub("", s)
+    s = _FUNCTION_RE.sub("", s)
+    s = _MARK_RE.sub("", s)
+    s = re.sub(r"\(\s*\)", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return _sentence_case(s)
+
+
+def printed_name(row):
+    """Name used in the documents: the reviewed 'doc_name' column, falling back to the TDS name."""
+    return clean(row.get("doc_name")) or clean(row.get("name"))
+
+
+def sub_label(sub_row, parent_name):
+    """Sub-component label; the standardization is added only if the parent name does not already state it
+    ('Fulvic acids' under 'Primavie (Shilajit) 50% fulvic acids', not 'Fulvic acids (50%)')."""
+    label, std = printed_name(sub_row), clean(sub_row.get("standardization"))
+    squash = lambda t: re.sub(r"\s+", "", t).replace(",", ".").lower()
+    if std and squash(std) not in squash(parent_name):
+        label += f" ({std})"
+    return label
+
+
 def nrv_per_unit(nrv, basis, daily_dose):
     """%NRV printed in the TDS -> %NRV for ONE unit (capsule / sachet).
     The TDS value is usually for the whole daily dose: 3 capsules a day -> divide by 3; 1 a day -> unchanged.

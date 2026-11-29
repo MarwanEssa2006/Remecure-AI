@@ -1,11 +1,17 @@
-"""Validation rules + comparison between the original extraction and manual corrections."""
+"""Validation rules, conflict detection + comparison between the original extraction and manual corrections.
+
+Severity:  CRITICAL -> blocks generation (missing core data, unsupported values, UNRESOLVED CONFLICTS)
+           WARNING  -> must be reviewed (reviewer ticks 'I reviewed all warnings')
+           INFO     -> for information only"""
 import re
 
 from common import UNIT_TO_MG, clean, fmt_num, in_numbers, norm, numbers_in, same, to_float
-from extract import PRODUCT_GROUPS, READONLY
+from extract import PRODUCT_GROUPS, READONLY, _overlap, _tokens, build_rows, conflict, tds_tokens, wording_in_tds
 
 # FPS fields: if the TDS does not give them they are simply left blank (never a blocker).
 FPS_OPTIONAL = [k for g, items in PRODUCT_GROUPS.items() if g.startswith("FPS") for k, _ in items]
+FIELD_LABELS = {k: label for items in PRODUCT_GROUPS.values() for k, label in items}
+HEAVY_METALS = ("lead", "cadmium", "mercury")
 
 
 def page_corpus(p):
@@ -13,8 +19,87 @@ def page_corpus(p):
     return p["text"] + "\n" + "\n".join(rows)
 
 
-def validate(product, actives, subs, excs, pages, conflicts):
+def _mg(amount, unit):
+    a, f = to_float(amount), UNIT_TO_MG.get(clean(unit).lower())
+    return None if a is None or f is None else a * f
+
+
+def _mass_mg(text):
+    """'19,50 g' / '19.5 g' -> 19500.0 (mg); None if no '<number> <mass unit>' in the text."""
+    m = re.search(r"(\d[\d.,]*)\s*(mg|g|kg|mcg|µg|μg|ug)\b", clean(text), flags=re.I)
+    if not m:
+        return None
+    return _mg(m.group(1), m.group(2).lower())
+
+
+def detect_conflicts(product, actives, subs, excs):
+    """Contradictions inside the reviewed data, found by fixed rules (not by the model). Every one must be resolved
+    (fix the data so it disappears, or record a resolution note) before generation."""
+    out = []
+
+    def add(field, desc):
+        out.append(conflict(field, desc, "rule"))
+
+    # 1. components vs. dosage-form weight
+    w_mg = _mg(product.get("unit_weight_value"), product.get("unit_weight_unit"))
+    if w_mg:
+        total, skipped = 0.0, 0
+        for df in (actives, excs):
+            for _, r in df.iterrows():
+                v = _mg(r["amount"], r["unit"])
+                if v is None:
+                    skipped += 1
+                else:
+                    total += v
+        if skipped == 0 and abs(total - w_mg) > max(0.005 * w_mg, 1.0):  # formula components must add up (rounding only)
+            add("Composition", f"Listed ingredients sum to {fmt_num(total)} mg but the dosage form weight is {fmt_num(w_mg)} mg")
+
+    # 2. net content vs. units per package x unit weight
+    q, net = to_float(product.get("quantity")), _mass_mg(product.get("net_content"))
+    if w_mg and q and net and abs(q * w_mg - net) > 0.02 * net:
+        add("Net content", f"{fmt_num(q)} units x {fmt_num(w_mg)} mg = {fmt_num(q * w_mg / 1000)} g, but net content is "
+                           f"'{clean(product.get('net_content'))}'")
+
+    # 3. min / max consistency (actives and sub-components)
+    for label, df in (("Active", actives), ("Sub-component", subs)):
+        for _, r in df.iterrows():
+            name = clean(r["name"]) or clean(r["row_id"])
+            lo, hi, amt = to_float(r["min_amount"]), to_float(r["max_amount"]), to_float(r["amount"])
+            if lo is not None and hi is not None and lo > hi:
+                add(f"{label}: {name}", f"min {fmt_num(lo)} is greater than max {fmt_num(hi)}")
+            if amt is not None and ((lo is not None and amt < lo) or (hi is not None and amt > hi)):
+                add(f"{label}: {name}", f"amount {fmt_num(amt)} is outside its own limits "
+                                        f"({fmt_num(lo) if lo is not None else '-'} to {fmt_num(hi) if hi is not None else '-'})")
+
+    # 4. a sub-component cannot weigh more than its parent ingredient
+    parents = {norm(r["name"]): r for _, r in actives.iterrows()}
+    for _, s in subs.iterrows():
+        p = parents.get(norm(s["parent"]))
+        if p is None:
+            continue
+        s_mg, p_mg = _mg(s["amount"], s["unit"]), _mg(p["amount"], p["unit"])
+        if s_mg is not None and p_mg is not None and s_mg > p_mg * 1.0001:
+            add(f"Sub-component: {clean(s['name'])}", f"{fmt_num(s_mg)} mg is more than its parent "
+                                                      f"'{clean(p['name'])}' ({fmt_num(p_mg)} mg)")
+
+    # 5. the same ingredient listed twice with different amounts
+    seen = {}
+    for label, df in (("Active", actives), ("Excipient", excs)):
+        for _, r in df.iterrows():
+            k = norm(r["name"])
+            if not k:
+                continue
+            if k in seen and not same(seen[k], r["amount"]):
+                add(f"{label}: {clean(r['name'])}", f"listed twice with different amounts ({clean(seen[k])} and {clean(r['amount'])})")
+            seen.setdefault(k, r["amount"])
+    return out
+
+
+def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolutions=None, evidence=None):
+    """conflicts: model + rule conflicts ({"id","field","description","origin"}); resolutions: {id: note} for the ones the
+    reviewer resolved. evidence: product_evidence() of the reviewed product fields."""
     flags = []
+    resolutions = resolutions or {}
 
     def add(sev, where, issue):
         flags.append({"severity": sev, "where": where, "issue": issue})
@@ -22,10 +107,16 @@ def validate(product, actives, subs, excs, pages, conflicts):
     nums = set()
     for p in pages:
         nums |= numbers_in(page_corpus(p))
+    corpus = tds_tokens(pages)
+    tds_rows = [(numbers_in(txt), _tokens(txt)) for _, txt, _ in build_rows(pages)]
+    all_names = [(clean(n), _tokens(n)) for df in (actives, subs, excs) for n in df["name"] if clean(n)]
 
-    def check_amount(where, value, label="Amount"):
+    def names_on(row_tokens, min_share=0.6):
+        return [n for n, t in all_names if t and _overlap(t, row_tokens) >= min_share]
+
+    def check_amount(where, value, label="Amount", severity="WARNING"):
         if value is not None and not in_numbers(value, nums):
-            add("WARNING", where, f"{label} {fmt_num(value)} does not appear anywhere in the TDS - verify")
+            add(severity, where, f"{label} {fmt_num(value)} does not appear anywhere in the TDS - verify")
 
     def check_source(where, source_text, amount):
         """The name must be found in the PDF, and (for table rows) the amount must be on that same row."""
@@ -33,6 +124,54 @@ def validate(product, actives, subs, excs, pages, conflicts):
             add("WARNING", where, "Name could not be located in the PDF text - verify manually")
         elif " | " in source_text and amount is not None and not in_numbers(amount, numbers_in(source_text)):
             add("WARNING", where, f"Amount {fmt_num(amount)} is not on the same PDF row as the name - possible column mix-up")
+
+    def check_function(where, function):
+        """Functions are taken from the TDS only (company decision): wording not in the TDS blocks generation."""
+        f = clean(function)
+        if f and wording_in_tds(f, corpus) < 1.0:
+            add("CRITICAL", where, f"Function '{f}' is not stated in the TDS - functions must come from the TDS only "
+                                   "(clear it or correct it to the TDS wording)")
+
+    def check_doc_name(where, r):
+        """The printed name may only shorten / re-case the TDS name, never add words (also catches a stale name after
+        the TDS name was corrected)."""
+        d = clean(r.get("doc_name"))
+        if d and wording_in_tds(d, _tokens(r.get("name"))) < 1.0:
+            add("WARNING", where, f"Name printed in the documents ('{d}') has words that are not in the TDS name - check it")
+
+    def check_limits(where, r):
+        """Assay limits must be the TDS values exactly - never derived (no automatic ±20%). They must be printed
+        together on one TDS row; if that row names a DIFFERENT ingredient they were borrowed from it."""
+        vals = []
+        for col in ("min_amount", "max_amount"):
+            if not clean(r[col]):
+                continue
+            v = to_float(r[col])
+            if v is None:
+                add("CRITICAL", where, f"{col} is not a number")
+            else:
+                vals.append(v)
+        if not vals:
+            return
+        shown = " / ".join(fmt_num(v) for v in vals)
+        together = [toks for ns, toks in tds_rows if all(in_numbers(v, ns) for v in vals)]
+        if not together:
+            add("CRITICAL", where, f"Limits {shown} are not printed in the TDS - assay limits must be the TDS values "
+                                   "exactly (never calculated, e.g. ±20%)")
+            return
+        name, own = clean(r["name"]), _tokens(r["name"])
+        for toks in together:  # own row = this name matches the row at least as well as any other ingredient name
+            mine = _overlap(own, toks) if own else 0.0
+            best = max((_overlap(t, toks) for n, t in all_names if t and n != name), default=0.0)
+            if mine >= 0.6 and mine >= best:
+                return
+        others = {n for toks in together for n in names_on(toks) if n != name}
+        if others:
+            add("CRITICAL", where, f"Limits {shown} belong to another TDS line ({', '.join(sorted(others))}) - use this "
+                                   "ingredient's own TDS limits, or leave them empty")
+        else:
+            add("WARNING", where, f"Limits {shown} are in the TDS but not on the same row as the name - verify they belong "
+                                  "to this ingredient")
 
     # --- product (core fields block generation)
     core = [("name", "Product name"), ("display_name", "Name used in documents"), ("quantity", "Quantity per package"),
@@ -51,6 +190,18 @@ def validate(product, actives, subs, excs, pages, conflicts):
 
     if re.search(r"(?<!\S)0+(?!\S)", clean(product.get("display_name"))):
         add("CRITICAL", "Product", "The name used in documents contains a stray '0' - remove it")
+
+    # --- product-level evidence (fields without a row in the TDS must be checked by the reviewer)
+    for key, ev in (evidence or {}).items():
+        if ev["status"] == "not found":
+            label = FIELD_LABELS.get(key, key)
+            if key in HEAVY_METALS:
+                add("WARNING", "Heavy metals", f"{label} '{ev['value']}' is not printed in the TDS. Keep it only if it is a "
+                                               "company-approved specification; otherwise clear it")
+            else:
+                add("WARNING", "Product evidence", f"{label} '{ev['value']}' could not be located in the TDS - verify")
+    if not any(clean(product.get(k)) for k in HEAVY_METALS):
+        add("INFO", "Heavy metals", "No heavy-metal limits in the TDS: that FPS section stays blank")
 
     # --- actives
     if actives.empty:
@@ -72,7 +223,9 @@ def validate(product, actives, subs, excs, pages, conflicts):
         if clean(r["amount_basis"]) != "per_unit":
             add("CRITICAL", where, f"Amount basis is '{clean(r['amount_basis']) or 'unknown'}' - must be confirmed as per_unit")
         if not clean(r["function"]):
-            add("WARNING", where, "Function not stated in the TDS (left blank in the COC unless you fill it)")
+            add("WARNING", where, "Function not stated in the TDS (left blank in the COC)")
+        check_function(where, r["function"])
+        check_doc_name(where, r)
         if clean(r["nrv_percent"]):
             nrv = to_float(r["nrv_percent"])
             if nrv is None:
@@ -82,9 +235,7 @@ def validate(product, actives, subs, excs, pages, conflicts):
         if clean(r["review_reason"]):
             add("WARNING", where, "Model asked for review: " + clean(r["review_reason"]))
         check_source(where, r["source_text"], amt)
-        for col in ("min_amount", "max_amount"):
-            if clean(r[col]) and to_float(r[col]) is None:
-                add("CRITICAL", where, f"{col} is not a number")
+        check_limits(where, r)
 
     # --- %NRV: the TDS value is usually for the whole daily dose, the COC needs it per ONE unit
     if any(clean(x) for x in actives["nrv_percent"]):
@@ -115,6 +266,8 @@ def validate(product, actives, subs, excs, pages, conflicts):
                 add("CRITICAL", where, "Unit is missing")
         if clean(r["row_id"]):
             check_source(where, r["source_text"], amt)
+        check_limits(where, r)
+        check_doc_name(where, r)
 
     # --- excipients
     for _, r in excs.iterrows():
@@ -132,34 +285,112 @@ def validate(product, actives, subs, excs, pages, conflicts):
             add("CRITICAL", where, f"Amount basis is '{clean(r['amount_basis']) or 'unknown'}' - must be confirmed as per_unit")
         if not clean(r["function"]):
             add("WARNING", where, "Function not stated in the TDS")
+        check_function(where, r["function"])
+        check_doc_name(where, r)
         if clean(r["review_reason"]):
             add("WARNING", where, "Model asked for review: " + clean(r["review_reason"]))
         check_source(where, r["source_text"], amt)
 
-    # --- do the listed components add up to the unit weight?
-    w = to_float(product.get("unit_weight_value"))
-    wf = UNIT_TO_MG.get(clean(product.get("unit_weight_unit")).lower())
-    if w and wf:
-        total, skipped = 0.0, 0
-        for df in (actives, excs):
-            for _, r in df.iterrows():
-                a, f = to_float(r["amount"]), UNIT_TO_MG.get(clean(r["unit"]).lower())
-                if a is None or f is None:
-                    skipped += 1
-                else:
-                    total += a * f
-        target = w * wf
-        if skipped == 0 and abs(total - target) > 0.02 * target:
-            add("WARNING", "Consistency", f"Listed ingredients sum to {fmt_num(total)} mg but dosage form weight is "
-                                          f"{fmt_num(target)} mg")
+    # --- microbiology (FPS)
+    if micro is not None:
+        for _, r in micro.iterrows():
+            where = "Micro: " + (clean(r["name"]) or clean(r["row_id"]) or "(new row)")
+            if not clean(r["name"]):
+                add("CRITICAL", where, "Parameter name is missing")
+            if not clean(r["limit"]):
+                add("WARNING", where, "Limit is empty")
+            if clean(r.get("row_id")) and not clean(r.get("source_text")):
+                add("WARNING", where, "Parameter could not be located in the PDF text - verify manually")
 
+    # --- conflicts: unresolved ones block generation
     for c in conflicts:
-        add("WARNING", "Conflict reported by model", f"{c.get('field')}: {c.get('description')}")
+        where = f"Conflict ({'model' if c.get('origin') == 'model' else 'rule'})"
+        note = clean(resolutions.get(c.get("id")))
+        if note:
+            add("INFO", where, f"Resolved - {c.get('field')}: {c.get('description')} | Resolution: {note}")
+        else:
+            add("CRITICAL", where, f"Unresolved - {c.get('field')}: {c.get('description')}")
 
     # --- FPS fields that will stay blank (information only)
     blank = [k for k in FPS_OPTIONAL if not clean(product.get(k))]
     if blank:
         add("INFO", "FPS", "Left blank (not in the TDS): " + ", ".join(blank))
+    return flags
+
+
+# A specification that states a limit or range (a result may never just repeat it).
+_LIMIT_WORDS = re.compile(r"between|not more than|not less than|\bnmt\b|\bnlt\b|\bmax|\bmin|less than|more than|[≤≥<>±]", re.I)
+
+
+NO_RESULTS_WARNING = ("Analytical results were not provided in the source TDS. The COA 'Result' column will be left blank: "
+                      "only specifications / acceptance criteria are printed, and the document does not show that any "
+                      "laboratory test was performed.")
+
+
+def validate_coa(product, tests, results, qc, pages=None, statements=None):
+    """COA-only checks (the shared checks of validate() also apply to the COA).
+    tests: coa.coa_tests(...); results: {key: {"result", "reference"}} typed by the reviewer;
+    pages: TDS pages; statements: coa.coa_statements(template) - the template's fixed declarations."""
+    from coa import micro_compliance, micro_verdict, statement_supported
+
+    flags = []
+
+    def add(sev, where, issue):
+        flags.append({"severity": sev, "where": where, "issue": issue})
+
+    entered, sections_with_results = 0, set()
+    for t in tests:
+        r = results.get(t["key"]) or {}
+        res, ref, spec = clean(r.get("result")), clean(r.get("reference")), clean(t["specification"])
+        where = f"COA result: {t['section']} - {t['test']}"
+        if not res:
+            if ref:
+                add("WARNING", where, f"Lab reference '{ref}' given but no result")
+            continue
+        entered += 1
+        sections_with_results.add(t["section"])
+        if not ref:
+            add("CRITICAL", where, "Result has no lab report reference - every result must be traceable to an analysis "
+                                   "of the batch (a TDS gives specifications, not results)")
+        if spec and _LIMIT_WORDS.search(spec) and norm(res) == norm(spec):
+            add("CRITICAL", where, "Result is the specification limit itself - enter the measured value, never the limit")
+        m = re.search(r"between\s+([\d.,]+)\s+and\s+([\d.,]+)", spec, re.I)
+        val = to_float((re.search(r"\d[\d.,]*", res) or [None])[0]) if re.search(r"\d", res) else None
+        if m and val is not None:
+            lo, hi = to_float(m.group(1)), to_float(m.group(2))
+            if lo is not None and hi is not None and not lo <= val <= hi:
+                add("WARNING", where, f"Result {fmt_num(val)} is outside the specification ({spec}) - check before issuing")
+        if t["section"] == "Microbiology" and micro_verdict(res, spec) == "fail":
+            add("WARNING", where, f"Result '{res}' does not meet the acceptance criterion '{spec}' - check before issuing")
+    # Blank results never block: the COA is issued with an empty Result column (specifications only).
+    if not entered:
+        add("WARNING", "COA results", NO_RESULTS_WARNING)
+    # Compliance claims: the same functions decide what build_coa prints.
+    include, reasons = micro_compliance(tests, results)
+    if include:
+        add("INFO", "COA compliance", "Microbiological compliance statement included: every microbiology result is "
+                                      "referenced and meets its acceptance criterion")
+    elif "Microbiology" in sections_with_results:  # results entered but incomplete / ambiguous / failing
+        add("WARNING", "COA compliance", "Microbiological compliance statement will be omitted - " + "; ".join(reasons))
+    else:
+        add("INFO", "COA compliance", "Microbiological compliance statement will be omitted (no microbiology results); "
+                                      "the microbiology specifications are still printed")
+    unsupported = [s for s in (statements or []) if not statement_supported(s, pages)]
+    if unsupported:
+        add("WARNING", "COA compliance", f"{len(unsupported)} fixed declaration(s) of the template are not stated in the TDS "
+                                         "and will be left out: " + " | ".join(s[:70] for s in unsupported))
+
+    for _, q in qc.iterrows():
+        where = "COA QC: " + (clean(q["parameter"]) or clean(q["row_id"]) or "(new row)")
+        if not clean(q["parameter"]):
+            add("CRITICAL", where, "Parameter name is missing")
+            continue
+        if not clean(q["specification"]):
+            add("WARNING", where, "Specification is empty")
+        if clean(q.get("row_id")) and not clean(q.get("source_text")):
+            add("WARNING", where, "Parameter could not be located in the PDF text - verify manually")
+    if not clean(product.get("coa_packaging")):
+        add("INFO", "COA", "Packaging description is blank (no primary packaging data in the TDS)")
     return flags
 
 
