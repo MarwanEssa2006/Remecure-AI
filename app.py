@@ -82,7 +82,11 @@ def run_extraction(pdf, send_all, use_cache, strip_formula):
     t0 = time.time()
     with st.status("Extracting...", expanded=True) as status:
         st.write("Reading the PDF...")
-        pages = read_pdf(pdf.getvalue())
+        try:
+            pages = read_pdf(pdf.getvalue())
+        except ValueError as e:
+            status.update(label=str(e), state="error")
+            return
         if not any(p["text"].strip() for p in pages):
             status.update(label="No text found in this PDF (scanned?). OCR is not supported.", state="error")
             return
@@ -119,10 +123,7 @@ def main():
         load_templates(st.sidebar)
         key = get_api_key()
         if key:
-            st.success(f"GEMINI_API_KEY found ({key[:4]}..., {len(key)} characters)")
-            if not key.startswith("AIza"):
-                st.warning("This is not a Google AI Studio key (those start with 'AIza'). Gemini will reject it. "
-                           "Check .env, Colab Secrets and environment variables for an old key.")
+            st.success(f"GEMINI_API_KEY found ({key[:4]}..., {len(key)} characters)")  # validity is shown by the first call
         else:
             st.error("GEMINI_API_KEY not found (.env or Colab Secrets).")
         st.caption(f"Model: {MODEL}")

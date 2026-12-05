@@ -14,6 +14,10 @@ FIELD_LABELS = {k: label for items in PRODUCT_GROUPS.values() for k, label in it
 HEAVY_METALS = ("lead", "cadmium", "mercury")
 
 
+OWN_DOCUMENT_RE = re.compile(r"certificate\s+of\s+(composition|analysis)|finished\s+product\s+specification")
+TDS_TITLE_RE = re.compile(r"technical\s*data\s*sheet|ficha\s+t[eé]cnica|\btds\b|product\s+data\s+sheet|specification\s+sheet")
+
+
 def page_corpus(p):
     rows = [" ".join(r) for t in p["tables"] for r in t]
     return p["text"] + "\n" + "\n".join(rows)
@@ -103,6 +107,16 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
 
     def add(sev, where, issue):
         flags.append({"severity": sev, "where": where, "issue": issue})
+
+    # --- the source must be the supplier TDS, not a document generated from it (no circular / untraceable sources)
+    first = (pages[0]["text"] if pages else "").lower()
+    every = " ".join(page_corpus(p) for p in pages).lower()
+    if OWN_DOCUMENT_RE.search(first) and not TDS_TITLE_RE.search(first):
+        add("CRITICAL", "Source document", "The uploaded PDF is a Certificate of Composition / Analysis or a Finished Product "
+                                           "Specification, not a supplier TDS - documents must be generated from the TDS")
+    elif not TDS_TITLE_RE.search(every):
+        add("WARNING", "Source document", "The uploaded PDF does not call itself a Technical Data Sheet - check that it is "
+                                          "the supplier TDS")
 
     nums = set()
     for p in pages:

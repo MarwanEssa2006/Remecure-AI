@@ -27,7 +27,7 @@ FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemin
 MAX_TRIES = int(os.getenv("GEMINI_MAX_TRIES", "3"))  # attempts per model
 TIMEOUT_MS = int(float(os.getenv("GEMINI_TIMEOUT_SEC", "90")) * 1000)
 BACKOFF = [3, 8, 15]  # seconds to wait before attempt 2, 3, 4
-PROMPT_VERSION = "7"
+PROMPT_VERSION = "8"
 CACHE_DIR = os.getenv("COC_CACHE_DIR", ".cache")
 
 
@@ -49,15 +49,21 @@ def get_api_key():
 
 
 def read_pdf(pdf_bytes):
+    """PDF -> [{"page", "text", "tables"}]. A damaged, encrypted or non-PDF file raises ValueError with a clear message
+    (instead of a raw pdfminer traceback in the app)."""
     import pdfplumber
 
     pages = []
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for i, pg in enumerate(pdf.pages, start=1):
-            tables = []
-            for t in pg.extract_tables() or []:
-                tables.append([[clean(c).replace("\n", " ") for c in row] for row in t])
-            pages.append({"page": i, "text": pg.extract_text() or "", "tables": tables})
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for i, pg in enumerate(pdf.pages, start=1):
+                tables = []
+                for t in pg.extract_tables() or []:
+                    tables.append([[clean(c).replace("\n", " ") for c in row] for row in t])
+                pages.append({"page": i, "text": pg.extract_text() or "", "tables": tables})
+    except Exception as e:
+        raise ValueError(f"This file could not be read as a PDF (damaged, password-protected or not a PDF): "
+                         f"{type(e).__name__}") from e
     return pages
 
 
@@ -131,6 +137,9 @@ ABSOLUTE RULES
 - "qc": quality-control / physical-chemical parameters with their SPECIFICATION exactly as printed (e.g. disintegration time "Capsules (G, G-B, HPMC) < 30 min", capsule size "00 caps- 23,04 ± 0,5 mm", uniformity of mass), and the method code if printed. These are specification limits, NEVER analytical results. Do not repeat the organoleptic or microbiological lines here.
 - "heavy_metals": only if the TDS prints numeric limits (e.g. "Not more than 3 ppm"); otherwise null. A general statement such as "complies with Regulation 2023/915" is NOT a limit -> null. Never use legal or typical default limits.
 - Product fields (storage, shelf life, packaging, organoleptic...): copy the TDS wording (English half); do not add conditions the TDS does not state.
+- "storage": only how the PRODUCT is to be stored (e.g. "Store in a cool and dry place."). Never include transport, freight, pallet, warehouse or shipping handling instructions.
+- "shelf_life": only the duration, e.g. "3 years" (not the whole sentence).
+- "qc" text in English only: translate Spanish words (e.g. "peso medio" -> "average weight").
 
 JSON SHAPE (use null for anything missing)
 {"product":{"name":str,"quantity_per_package":number,"dosage_form":str(singular, e.g. "Capsule","Sachet"),"format":str(e.g. "Capsule 00","Powder"),
