@@ -2,6 +2,7 @@
 import copy
 import datetime
 import io
+import re
 
 from docx import Document
 from docx.oxml import OxmlElement
@@ -205,9 +206,11 @@ def build_fps(template_bytes, product, actives, subs, micro):
         t_assay._tbl.remove(r._tr)
     # Heavy metals: only limits printed in the TDS (or entered by the reviewer); no company defaults -> otherwise blank.
     hm_vals = [clean(product[k]) for k in ("lead", "cadmium", "mercury")]
-    for r in rows[7:9]:  # PDF-conversion artefact: a large right indent wrapped 'Cadmium' once letters are no longer condensed
-        for p in r.cells[0].paragraphs:
+    for r in rows[7:9]:  # PDF-conversion artefact: a 3" right indent was what pushed 'Mercury' to its own line (and, without
+        for p in r.cells[0].paragraphs:  # condensed letters, broke 'Cadmiu/m'): clear it and break the lines explicitly
             p.paragraph_format.right_indent = 0
+            if re.fullmatch(r"\s*Cadmium\s+Mercury\s*", p.text):
+                set_text(p, "Cadmium\nMercury")
     hm_par = hm_rows.cells[1].paragraphs[-1]
     set_text(hm_par, "\n".join(hm_vals) if any(hm_vals) else "")
     if not any(hm_vals):
