@@ -264,11 +264,15 @@ def cached_extract(prompt_text, use_cache=True, progress=None, notify=None):
     if use_cache and os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
-        return d["data"], d["raw"], True, d.get("model", MODEL)
+        if d.get("model", MODEL) == MODEL:  # older caches may hold a fallback answer under the primary model's key
+            return d["data"], d["raw"], True, d.get("model", MODEL)
     data, raw, used = call_llm(prompt_text, progress, notify)
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"data": data, "raw": raw, "model": used}, f, ensure_ascii=False)
+    # Only the primary model's answer is cached: a fallback answer (used while the primary is busy) must not become
+    # the permanent answer for this TDS - live QA showed the fallback inventing assay limits.
+    if used == MODEL:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"data": data, "raw": raw, "model": used}, f, ensure_ascii=False)
     return data, raw, False, used
 
 
