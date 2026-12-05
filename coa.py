@@ -14,8 +14,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
-from common import (clean, fmt_amount, fmt_num, form_plural_lower, form_plural_title, heading_text, norm, printed_name, sub_label,
-                    to_float, weight_sentence)
+from common import (clean, fmt_amount, fmt_num, form_plural_lower, form_plural_title, heading_text, norm, printed_name,
+                    shelf_life_text, sub_label, to_float, weight_sentence)
 from doc_config import SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, clear_cell_border, compact_layout, drop_row_height, fix_signature,
                         keep_last_row_with_next, no_split_rows, normalize_typography, relocate_watermark, set_text, shrink_tall_rows)
@@ -274,8 +274,7 @@ def build_coa(template_bytes, product, actives, subs, micro, qc, results=None, p
     # --- general information (specification data from the TDS)
     cell = lambda r: t_gen.rows[r].cells[1]
     set_text(cell(0).paragraphs[0], clean(product["format"]))
-    shelf = clean(product["shelf_life"])
-    set_text(cell(1).paragraphs[0], f"{shelf} from manufacturing date" if shelf else "")
+    set_text(cell(1).paragraphs[0], shelf_life_text(product["shelf_life"]))
     set_text(cell(2).paragraphs[0], clean(product.get("coa_packaging")))
     q = to_float(product["quantity"])
     set_text(cell(3).paragraphs[0], f"{fmt_num(q)} {form_plural_title(form)}" if q is not None else "")

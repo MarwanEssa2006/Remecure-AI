@@ -486,7 +486,10 @@ def product_evidence(product, pages):
             continue
         if key in NUMERIC_KEYS or not _tokens(val):  # numbers, or values without words such as "19.5 g"
             vals = [to_float(val)] if key in NUMERIC_KEYS else list(numbers_in(val))
-            ok = bool(vals) and all(v is not None and in_numbers(v, nums) for v in vals)
+            if vals:
+                ok = all(v is not None and in_numbers(v, nums) for v in vals)
+            else:  # a bare unit such as 'mg' / 'g': look for it as a whole word in the TDS text
+                ok = any(re.search(rf"(?<![A-Za-z]){re.escape(val)}(?![A-Za-z])", txt, re.I) for _, txt, _ in rows)
             out[key] = {"value": val, "page": None, "source_text": None, "status": "number found" if ok else "not found"}
             continue
         pg, txt = find_evidence(val, None, rows, row_tokens)

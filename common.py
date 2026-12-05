@@ -128,7 +128,8 @@ def in_numbers(value, nums):
 
 # Supplier internal codes: '(2-CORDYCEPS.7)', '(6-AC.CELULOSA.102)r', '(6-AG.ESTEARATO.MG)', '(Red46/Red46)'.
 # Deliberately narrow so '(2.5%)', '(E-172)', '(5-MTHF)', '(Cel 102)' are never touched.
-_CODE_RE = re.compile(r"\s*\((?:\d+-[A-Z][A-Z0-9]*\.[A-Z0-9.]+|[A-Za-z]+\d+/[A-Za-z]+\d+)\)[a-z]?(?!\w)")
+# PDF text extraction sometimes inserts a space after the hyphen: '(6- AG.DIOXIDOSILICIO)'.
+_CODE_RE = re.compile(r"\s*\((?:\d+-\s?[A-Z][A-Z0-9]*\.[A-Z0-9.]+|[A-Za-z]+\d+/[A-Za-z]+\d+)\)[a-z]?(?!\w)")
 _FUNCTION_RE = re.compile(r"\s*\((?:[a-z\- ]*agent|sweeteners?|flavou?rings?|preservatives?|colou?rs?|emulsifiers?|"
                           r"antioxidants?|thickeners?|stabili[sz]ers?|acidity regulators?|humectants?)\)", re.I)
 _MARK_RE = re.compile(r"\s*\(\*+\)")
@@ -174,6 +175,19 @@ def sub_label(sub_row, parent_name):
     if std and squash(std) not in squash(parent_name):
         label += f" ({std})"
     return label
+
+
+def shelf_life_text(value):
+    """Shelf life as printed in the documents: '<duration> from manufacturing date'.
+    The model sometimes returns the whole TDS sentence ('3 years from manufacturing date, keeping it closed in its
+    original packaging...'); the templates already carry the 'keep it closed' wording, so only the duration is used."""
+    s = clean(value)
+    if not s:
+        return ""
+    m = re.match(r"\s*(\d+(?:[.,]\d+)?\s*(?:years?|months?))\b", s, re.I)
+    if m:
+        return f"{m.group(1)} from manufacturing date"
+    return s if re.search(r"manufactur", s, re.I) else f"{s} from manufacturing date"
 
 
 def nrv_per_unit(nrv, basis, daily_dose):

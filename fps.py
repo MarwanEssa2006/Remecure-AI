@@ -8,8 +8,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
-from common import (clean, fmt_amount, fmt_num, form_plural_lower, form_plural_title, heading_text, norm, printed_name, sub_label, to_float,
-                    weight_sentence)
+from common import (clean, fmt_amount, fmt_num, form_plural_lower, form_plural_title, heading_text, norm, printed_name, shelf_life_text,
+                    sub_label, to_float, weight_sentence)
 from doc_config import SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, compact_layout, fill_placeholders, fix_signature, keep_last_row_with_next,
                         no_split_rows, normalize_typography, relocate_watermark, remove_paragraph, set_text, shrink_tall_rows)
@@ -191,8 +191,7 @@ def build_fps(template_bytes, product, actives, subs, micro):
     set_text(cell(4).paragraphs[1], clean(product["net_content_labeling"]))
     _fill_sections(cell(5), PRIMARY, product)
     _fill_sections(cell(6), SECONDARY, product)
-    shelf = clean(product["shelf_life"])
-    set_text(cell(7).paragraphs[0], f"{shelf} from manufacturing date" if shelf else "")
+    set_text(cell(7).paragraphs[0], shelf_life_text(product["shelf_life"]))
     set_text(cell(8).paragraphs[0], clean(product["storage"]))
     dd = to_float(product["daily_dose"])
     unit_word = form.lower() if dd == 1 else form_plural_lower(form)
@@ -206,6 +205,9 @@ def build_fps(template_bytes, product, actives, subs, micro):
         t_assay._tbl.remove(r._tr)
     # Heavy metals: only limits printed in the TDS (or entered by the reviewer); no company defaults -> otherwise blank.
     hm_vals = [clean(product[k]) for k in ("lead", "cadmium", "mercury")]
+    for r in rows[7:9]:  # PDF-conversion artefact: a large right indent wrapped 'Cadmium' once letters are no longer condensed
+        for p in r.cells[0].paragraphs:
+            p.paragraph_format.right_indent = 0
     hm_par = hm_rows.cells[1].paragraphs[-1]
     set_text(hm_par, "\n".join(hm_vals) if any(hm_vals) else "")
     if not any(hm_vals):
