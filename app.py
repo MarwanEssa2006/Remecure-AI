@@ -5,11 +5,13 @@ TDS PDF -> Gemini extraction -> validation -> human review -> COC, FPS and COA (
 COA: specifications come from the TDS; the Result column only holds results typed in from the batch lab report.
 
 Files that must sit together:  app.py common.py extract.py validate.py docx_utils.py doc_config.py coc.py fps.py coa.py
+  declarations.py (Registration Declaration + Hormones-Steroids Free Certificate)
   Shipping Document Editor (sidebar "Tool"): shipping_ui.py shipping_pdf.py assets/remecure_logo.jpg (needs PyMuPDF)
 PDF download needs LibreOffice (Colab: !apt-get -qq install -y libreoffice-writer fonts-crosextra-carlito ;
   Windows: install LibreOffice, found automatically in Program Files)
 Pending company settings (signatory, COC statements): doc_config.py
 Templates (or upload them in the sidebar):  COC_Template.docx  FPS_Template.docx  COA_Template.docx (or "COA_Template 1.docx")
+  Registration_Declaration_Template.docx  Hormones-Steroids_Free_Certificate_Template.docx
 API key:  GEMINI_API_KEY in .env or in Colab Secrets
 Run:      streamlit run app.py
 """
@@ -25,6 +27,8 @@ import streamlit as st
 
 from coa import build_coa, coa_statements, coa_tests
 from coc import build_coc
+from declarations import (build_hormone_free, build_registration, hormone_free_checks, parse_countries,
+                          registration_countries)
 from common import clean, nrv_per_unit, same
 from docx_utils import docx_to_pdf
 from extract import (FALLBACK_MODELS, MAX_TRIES, MODEL, PRODUCT_GROUPS, PRODUCT_KEYS, QC_COLS, READONLY, cached_extract, conflict,
@@ -37,8 +41,13 @@ TEMPLATES = {
     "coc": ("COC template (.docx)", ["COC_Template.docx", "coc_template.docx"]),
     "fps": ("FPS template (.docx)", ["FPS_Template.docx", "fps_template.docx"]),
     "coa": ("COA template (.docx)", ["COA_Template.docx", "COA_Template 1.docx", "coa_template.docx"]),
+    "reg": ("Registration Declaration template (.docx)", ["Registration_Declaration_Template.docx"]),
+    "hsf": ("Hormones-Steroids Free Certificate template (.docx)",
+            ["Hormones-Steroids_Free_Certificate_Template.docx", "Hormones-Steroids_Free_Certificate_Template (1).docx"]),
 }
-KINDS = ("coc", "fps", "coa")
+KINDS = ("coc", "fps", "coa", "reg", "hsf")
+LABELS = {"coc": "COC", "fps": "FPS", "coa": "COA", "reg": "Registration Declaration", "hsf": "Hormones-Steroids Free Certificate"}
+FILE_PREFIX = {"coc": "COC", "fps": "FPS", "coa": "COA", "reg": "Registration_Declaration", "hsf": "Hormones_Steroids_Free"}
 TOOLS = ("COC / FPS / COA Generator", "Shipping Document Editor")
 
 
@@ -55,9 +64,9 @@ def load_templates(sidebar):
                         ss[f"tpl_{key}"] = f.read()
                     break
         if f"tpl_{key}" in ss:
-            sidebar.success(f"{key.upper()} template loaded")
+            sidebar.success(f"{LABELS[key]} template loaded")
         else:
-            sidebar.error(f"{key.upper()} template not found. Upload it here or save it as '{paths[0]}'.")
+            sidebar.error(f"{LABELS[key]} template not found. Upload it here or save it as '{paths[0]}'.")
 
 
 def pdf_pages(pdf_bytes):
@@ -278,6 +287,16 @@ def main():
         else:
             st.caption("No COA-specific issues.")
 
+    hsf_flags = hormone_free_checks(product, actives, subs, excs, ex["pages"])
+    hsf_crit = [f for f in hsf_flags if f["severity"] == "CRITICAL"]
+    with st.expander(f"Hormones-Steroids Free checks ({len(hsf_crit)} critical, {len(hsf_flags) - len(hsf_crit)} warning(s)) "
+                     "- apply to that certificate only", expanded=bool(hsf_crit)):
+        if hsf_flags:
+            st.dataframe(pd.DataFrame(hsf_flags), width="stretch", hide_index=True)
+        else:
+            st.caption("No ingredient in the TDS contradicts the declaration (hormones, steroids, psychotropic drugs, "
+                       "alcohol, pork derivatives).")
+
     # ---- original vs corrected
     changes = [f"Product [{k}]: '{ex['product'].get(k, '')}' -> '{product[k]}'" for k in PRODUCT_KEYS if not same(ex["product"].get(k, ""), product[k])]
     changes += diff_frames("Active", ex["frames"]["actives"], actives)
@@ -304,26 +323,46 @@ def main():
     st.subheader("5. Generate documents")
     reviewed = st.checkbox("I reviewed all warnings and the data matches the TDS", key=f"rev_{xid}")
     # Fingerprint of everything that goes into the documents: a document generated from other data is never offered.
-    data_sig = hashlib.sha1(json.dumps({"data": report["corrected"], "resolutions": resolutions, "coa": coa_results},
-                                       sort_keys=True, default=str).encode()).hexdigest()
+    if "tpl_reg" in ss and ss.get("reg_tpl_hash") != hashlib.sha1(ss["tpl_reg"]).hexdigest():
+        ss["reg_tpl_hash"] = hashlib.sha1(ss["tpl_reg"]).hexdigest()
+        try:  # the countries already written in the template pre-fill the field
+            ss["reg_default"] = ", ".join(registration_countries(ss["tpl_reg"]))
+        except Exception:  # a wrong template is reported when generating
+            ss["reg_default"] = ""
+    countries = parse_countries(st.text_input(
+        "Registration countries (Registration Declaration - not in the TDS, confirm them)",
+        value=ss.get("reg_default", ""), key=f"reg_countries_{xid}", help="Comma-separated, e.g. Denmark, Spain, Portugal, Oman"))
+    data_sig = hashlib.sha1(json.dumps({"data": report["corrected"], "resolutions": resolutions, "coa": coa_results,
+                                        "countries": countries}, sort_keys=True, default=str).encode()).hexdigest()
     safe = re.sub(r"[^A-Za-z0-9]+", "_", clean(product["display_name"]) or "product")
     stamp = f"{datetime.date.today():%Y%m%d}"
     docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    for col, kind in zip(st.columns(len(KINDS)), KINDS):
+    for col, kind in [(c, k) for row in (KINDS[:3], KINDS[3:]) for c, k in zip(st.columns(3), row)]:
+        label = LABELS[kind]
         tpl_ok = f"tpl_{kind}" in ss
         if not tpl_ok:
-            col.error(f"{kind.upper()} template missing - cannot generate.")
-        blocked = bool(crit) or (kind == "coa" and bool(coa_crit))
+            col.error(f"{label} template missing - cannot generate.")
+        blocked = bool(crit) or (kind == "coa" and bool(coa_crit)) or (kind == "hsf" and bool(hsf_crit)) or \
+            (kind == "reg" and not countries)
         if kind == "coa" and coa_crit:
             col.error(f"{len(coa_crit)} COA critical issue(s) - see 'COA checks'.")
-        if col.button(f"Generate {kind.upper()}", disabled=blocked or not reviewed or not tpl_ok, key=f"gen_{kind}"):
+        if kind == "hsf" and hsf_crit:
+            col.error(f"{len(hsf_crit)} critical issue(s) - see 'Hormones-Steroids Free checks'.")
+        if kind == "reg" and not countries:
+            col.error("Enter at least one registration country.")
+        if col.button(f"Generate {label}", disabled=blocked or not reviewed or not tpl_ok, key=f"gen_{kind}"):
             try:
                 if kind == "coc":
                     data, notes = build_coc(ss["tpl_coc"], product, actives, subs, excs, ex["footnote"])
                 elif kind == "fps":
                     data, notes = build_fps(ss["tpl_fps"], product, actives, subs, micro)
-                else:
+                elif kind == "coa":
                     data, notes = build_coa(ss["tpl_coa"], product, actives, subs, micro, qc, coa_results, ex["pages"])
+                elif kind == "reg":
+                    data, notes = build_registration(ss["tpl_reg"], product, countries)
+                else:
+                    data, notes = build_hormone_free(ss["tpl_hsf"], product)
+                    notes = notes + [f"{f['where']}: {f['issue']}" for f in hsf_flags]  # warnings to confirm
                 ss[f"{kind}_docx"], ss[f"{kind}_notes"], ss[f"{kind}_sig"] = data, notes, data_sig
                 for suffix in ("pdf", "pdf_err", "preview"):
                     ss.pop(f"{kind}_{suffix}", None)
@@ -338,24 +377,24 @@ def main():
                     except Exception:  # the preview is a convenience; the files are still delivered
                         ss.pop(f"{kind}_preview", None)
             except Exception as e:
-                col.error(f"Could not generate the {kind.upper()}: {e}")
+                col.error(f"Could not generate the {label}: {e}")
         if f"{kind}_docx" in ss and (ss.get(f"{kind}_sig") != data_sig or blocked):
-            col.warning(f"The data changed after this {kind.upper()} was generated, or it now has critical issues. "
+            col.warning(f"The data changed after this {label} was generated, or it now has critical issues. "
                         "The old file is no longer offered - fix any issues and click Generate again.")
         elif f"{kind}_docx" in ss:
             b1, b2 = col.columns(2)
-            b1.download_button(f"Download {kind.upper()} (.docx)", ss[f"{kind}_docx"], mime=docx_mime,
-                               file_name=f"{kind.upper()}_{safe}_{stamp}.docx", key=f"dl_{kind}")
+            b1.download_button(f"Download {label} (.docx)", ss[f"{kind}_docx"], mime=docx_mime,
+                               file_name=f"{FILE_PREFIX[kind]}_{safe}_{stamp}.docx", key=f"dl_{kind}")
             if f"{kind}_pdf" in ss:
-                b2.download_button(f"Download {kind.upper()} (.pdf)", ss[f"{kind}_pdf"], mime="application/pdf",
-                                   file_name=f"{kind.upper()}_{safe}_{stamp}.pdf", key=f"dlpdf_{kind}")
+                b2.download_button(f"Download {label} (.pdf)", ss[f"{kind}_pdf"], mime="application/pdf",
+                                   file_name=f"{FILE_PREFIX[kind]}_{safe}_{stamp}.pdf", key=f"dlpdf_{kind}")
                 col.caption(f"PDF: {pdf_pages(ss[f'{kind}_pdf'])} page(s)")
             elif f"{kind}_pdf_err" in ss:
                 col.info(f"PDF not available: {ss[f'{kind}_pdf_err']}")
             for n in ss.get(f"{kind}_notes", []):
                 col.warning(n)
             if ss.get(f"{kind}_preview"):
-                with col.expander(f"Preview {kind.upper()}"):
+                with col.expander(f"Preview {label}"):
                     for img in ss[f"{kind}_preview"]:
                         st.image(img, width="stretch")
     st.caption("If you edit anything after generating, click Generate again.")
