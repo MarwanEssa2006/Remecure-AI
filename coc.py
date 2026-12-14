@@ -12,7 +12,7 @@ from docx.oxml.ns import qn
 from docx.shared import Pt
 
 from common import clean, fmt_amount, fmt_num, heading_text, norm, nrv_per_unit, printed_name, sub_label, to_float
-from doc_config import COC_STATEMENTS, SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
+from doc_config import COC_STATEMENTS, REGULATION_FOOTNOTE, SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, clone_rows, compact_layout, drop_row_height, fix_signature, keep_table_together,
                         merge_rows_visually, no_split_rows, normalize_typography, paragraph_copy_without_drawings, relocate_watermark,
                         remove_paragraph, replace_in_par, set_text)
@@ -71,21 +71,21 @@ def build_coc(template_bytes, product, actives, subs, excs, reg_footnote=None):
     set_text(_find(doc, "Date:"), "Date: " + datetime.date.today().strftime("%d/%m/%Y"))  # issue date, not the TDS date
     tol = to_float(product["tolerance"])
     weight_p = _find(doc, "Weight:")
+    # The tolerance is printed only when the TDS gives one for THIS unit weight (a drop has none; its bottle has one).
     set_text(weight_p, f"{form_title} Weight: {fmt_num(to_float(product['unit_weight_value']))} "
-                       f"{clean(product['unit_weight_unit'])} ± {fmt_num(tol)}%")
+                       f"{clean(product['unit_weight_unit'])}" + (f" ± {fmt_num(tol)}%" if tol is not None else ""))
     weight_p.paragraph_format.space_before = Pt(12)  # a clear line between the date and the weight, as on approved COCs
     weight_p.paragraph_format.space_after = Pt(6)
 
-    # Footnotes: the '**Regulation...' sentence comes from the TDS (verbatim); the NRV line is fixed template text.
+    # Footnotes: the '**Regulation...' sentence explains the '**' of the table header. It is copied verbatim from the TDS
+    # when the TDS prints it, otherwise the standard wording the FPS and COA templates print as fixed text is used, so the
+    # three documents never disagree (it cites the regulation, it is not product data).
     all_text = "\n".join(p.text for p in doc.paragraphs)
     nrv_p = _find(doc, "NRV:", required=False)
-    if "Guidance document for competent authorities" not in all_text:
-        if reg_footnote and nrv_p is not None:
-            new_p = paragraph_copy_without_drawings(nrv_p)
-            nrv_p._p.addnext(new_p._p)
-            set_text(new_p, reg_footnote)
-        else:
-            notes.append("The '**Regulation (EU) 1169/2011 ...' footnote was not found in the TDS, so it was not added.")
+    if "Guidance document for competent authorities" not in all_text and nrv_p is not None:
+        new_p = paragraph_copy_without_drawings(nrv_p)
+        nrv_p._p.addnext(new_p._p)
+        set_text(new_p, reg_footnote or REGULATION_FOOTNOTE)
 
     t_act, t_exc = doc.tables[0], doc.tables[1]
     replace_in_par(t_act.rows[0].cells[2].paragraphs[0], "[unit]", unit_lower)

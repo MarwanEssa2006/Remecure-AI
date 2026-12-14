@@ -50,3 +50,8 @@ DEFAULT_COC_STATEMENTS = [
     "All the ingredients used are of European origin.",
 ]
 COC_STATEMENTS = _json_list("REMECURE_COC_STATEMENTS", DEFAULT_COC_STATEMENTS)
+
+# Standard '**' footnote of the COC (identical to the fixed text of the FPS and COA templates). Used when the TDS does not
+# print it, so COC, FPS and COA always carry the same regulatory reference.
+REGULATION_FOOTNOTE = ("**Regulation (EU) 1169/2011, Guidance document for competent authorities, Tolerances for the control of "
+                       "compliance with EU legislation of nutrient values declared on labelling (Vitamins 80-150%. Minerals 80-145%).")

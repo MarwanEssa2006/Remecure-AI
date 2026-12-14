@@ -14,8 +14,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
-from common import (clean, fmt_amount, fmt_num, form_plural_lower, form_plural_title, heading_text, norm, printed_name,
-                    shelf_life_text, sub_label, to_float, weight_sentence)
+from common import (clean, fmt_amount, fmt_num, heading_text, norm, printed_name, shelf_life_text, sub_label, to_float, unit_word,
+                    units_per_package_text, weight_sentence)
 from doc_config import SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, clear_cell_border, compact_layout, drop_row_height, fix_signature,
                         keep_last_row_with_next, no_split_rows, normalize_typography, relocate_watermark, set_text, shrink_tall_rows)
@@ -172,8 +172,11 @@ def coa_statements(template_bytes):
 
 
 def _qc_label(q):
-    method = clean(q.get("method"))
-    return clean(q["parameter"]) + (f" ({method})" if method else "")
+    """Parameter + method code, without repeating a method the parameter text already contains."""
+    param, method = clean(q["parameter"]), clean(q.get("method"))
+    if method and re.sub(r"\W", "", method).lower() not in re.sub(r"\W", "", param).lower():
+        return f"{param} ({method})"
+    return param
 
 
 def _set_before(p, twips):
@@ -276,11 +279,9 @@ def build_coa(template_bytes, product, actives, subs, micro, qc, results=None, p
     set_text(cell(0).paragraphs[0], clean(product["format"]))
     set_text(cell(1).paragraphs[0], shelf_life_text(product["shelf_life"]))
     set_text(cell(2).paragraphs[0], clean(product.get("coa_packaging")))
-    q = to_float(product["quantity"])
-    set_text(cell(3).paragraphs[0], f"{fmt_num(q)} {form_plural_title(form)}" if q is not None else "")
+    set_text(cell(3).paragraphs[0], units_per_package_text(product))  # package unit: 30 Capsules / 1 Bottle
     dd = to_float(product["daily_dose"])
-    unit_word = form.lower() if dd == 1 else form_plural_lower(form)
-    set_text(cell(4).paragraphs[0], f"{fmt_num(dd)} {unit_word} per day" if dd is not None else "")
+    set_text(cell(4).paragraphs[0], f"{fmt_num(dd)} {unit_word(form, dd, title=False)} per day" if dd is not None else "")
     set_text(cell(5).paragraphs[0], weight_sentence(product, spaced_percent=True))
 
     # --- assay

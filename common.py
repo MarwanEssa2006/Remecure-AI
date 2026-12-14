@@ -67,11 +67,30 @@ def form_plural_lower(form):
     return form_plural_title(form).lower()
 
 
-def heading_text(product):
-    """'CANNON 30 Capsules'"""
+def unit_word(form, n, title=True):
+    """Unit name agreeing with a count: (Capsule, 30) -> 'Capsules'; (Bottle, 1) -> 'Bottle'; (drop, 2) -> 'drops'."""
+    f = clean(form)
+    if not f:
+        return ""
+    w = f if to_float(n) == 1 else (f if f.lower().endswith("s") else f + "s")
+    return (w[0].upper() + w[1:]) if title else w.lower()
+
+
+def package_unit(product):
+    """What 'quantity per package' counts (Capsule, Bottle, Sachet...). For solid forms it is the dosage form itself;
+    for liquids it differs from the dose unit (1 Bottle vs. 'per drop'). Older extractions have no such field."""
+    return clean(product.get("package_unit")) or clean(product.get("dosage_form"))
+
+
+def units_per_package_text(product):
+    """'30 Capsules' / '1 Bottle'"""
     q = to_float(product.get("quantity"))
-    parts = [clean(product.get("display_name")) or clean(product.get("name")), fmt_num(q) if q is not None else "",
-             form_plural_title(product.get("dosage_form"))]
+    return f"{fmt_num(q)} {unit_word(package_unit(product), q)}".strip() if q is not None else ""
+
+
+def heading_text(product):
+    """'CANNON 30 Capsules' / 'CURAGEN 1 Bottle'"""
+    parts = [clean(product.get("display_name")) or clean(product.get("name")), units_per_package_text(product)]
     return " ".join(p for p in parts if p)
 
 
@@ -133,7 +152,8 @@ _CODE_RE = re.compile(r"\s*\((?:\d+-\s?[A-Z][A-Z0-9]*\.[A-Z0-9.]+|[A-Za-z]+\d+/[
 _FUNCTION_RE = re.compile(r"\s*\((?:[a-z\- ]*agent|sweeteners?|flavou?rings?|preservatives?|colou?rs?|emulsifiers?|"
                           r"antioxidants?|thickeners?|stabili[sz]ers?|acidity regulators?|humectants?)\)", re.I)
 _MARK_RE = re.compile(r"\s*\(\*+\)")
-# Kept in capitals when a name is re-cased.
+STOPWORDS = {"IN", "OF", "AND", "THE", "FOR", "WITH", "OR", "ON", "TO", "AS", "BY", "FROM"}
+# Kept in capitals when a name is re-cased (words of up to 3 letters are kept anyway).
 ACRONYMS = {"HPMC", "MSM", "DHA", "EPA", "MCT", "GABA", "NAC", "DNA", "RNA", "ALA", "PQQ", "HMB", "BCAA", "EGCG", "NADH", "ATP",
             "FOS", "GOS", "CBD", "SAMe", "CMC", "HPC", "PVP", "PEG", "MCC", "USP", "EFSA"}
 
@@ -145,7 +165,20 @@ def _sentence_case(s):
     caps = [w for w in words if w.isupper() and w not in ACRONYMS]
     if len(caps) < 2 or len(caps) * 2 <= len(words):  # only names written mostly in capitals
         return s
-    out = re.sub(r"\b[A-Z]{3,}\b", lambda m: m.group(0) if m.group(0) in ACRONYMS else m.group(0).lower(), s)
+
+    def recase(m):
+        w = m.group(0)
+        if w in STOPWORDS:  # 'IN', 'OF', 'AND' ... are ordinary words
+            return w.lower()
+        if w in ACRONYMS:
+            return w
+        if len(w) <= 3:  # short words: abbreviations stay (MTC, TG, '1.0 MIO', 'UI/G'), ordinary words do not (OIL, DRY)
+            before, after = s[max(0, m.start() - 2):m.start()], s[m.end():m.end() + 1]
+            if not re.search(r"[AEIOU]", w) or re.search(r"[\d/]", before) or after == "/":
+                return w
+        return w.lower()
+
+    out = re.sub(r"\b[A-Z]{2,}\b", recase, s)
     out = re.sub(r"(^|\(\s*)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)  # first letter, and after '('
     return out
 

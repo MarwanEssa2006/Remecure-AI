@@ -9,8 +9,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
-from common import (clean, fmt_amount, fmt_num, form_plural_lower, form_plural_title, heading_text, norm, printed_name, shelf_life_text,
-                    sub_label, to_float, weight_sentence)
+from common import (clean, fmt_amount, fmt_num, heading_text, norm, printed_name, shelf_life_text, sub_label, to_float, unit_word,
+                    units_per_package_text, weight_sentence)
 from doc_config import SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, compact_layout, fill_placeholders, fix_signature, keep_last_row_with_next,
                         no_split_rows, normalize_typography, relocate_watermark, remove_paragraph, set_text, shrink_tall_rows)
@@ -186,8 +186,7 @@ def build_fps(template_bytes, product, actives, subs, micro):
     set_text(cell(0).paragraphs[0], clean(product["denomination"]))
     set_text(cell(1).paragraphs[0], clean(product["format"]))
     set_text(cell(2).paragraphs[0], weight_sentence(product, spaced_percent=True))
-    q = to_float(product["quantity"])
-    set_text(cell(3).paragraphs[0], f"{fmt_num(q)} {form_plural_title(form)}" if q is not None else "")
+    set_text(cell(3).paragraphs[0], units_per_package_text(product))  # package unit: 30 Capsules / 1 Bottle
     set_text(cell(4).paragraphs[0], clean(product["net_content"]))
     set_text(cell(4).paragraphs[1], clean(product["net_content_labeling"]))
     _fill_sections(cell(5), PRIMARY, product)
@@ -195,8 +194,7 @@ def build_fps(template_bytes, product, actives, subs, micro):
     set_text(cell(7).paragraphs[0], shelf_life_text(product["shelf_life"]))
     set_text(cell(8).paragraphs[0], clean(product["storage"]))
     dd = to_float(product["daily_dose"])
-    unit_word = form.lower() if dd == 1 else form_plural_lower(form)
-    set_text(cell(9).paragraphs[0], f"{fmt_num(dd)} {unit_word} per day" if dd is not None else "")
+    set_text(cell(9).paragraphs[0], f"{fmt_num(dd)} {unit_word(form, dd, title=False)} per day" if dd is not None else "")
 
     # --- assay / heavy metals / microbial
     rows = list(t_assay.rows)

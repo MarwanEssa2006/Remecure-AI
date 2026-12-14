@@ -27,7 +27,7 @@ FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemin
 MAX_TRIES = int(os.getenv("GEMINI_MAX_TRIES", "3"))  # attempts per model
 TIMEOUT_MS = int(float(os.getenv("GEMINI_TIMEOUT_SEC", "90")) * 1000)
 BACKOFF = [3, 8, 15]  # seconds to wait before attempt 2, 3, 4
-PROMPT_VERSION = "8"
+PROMPT_VERSION = "9"
 CACHE_DIR = os.getenv("COC_CACHE_DIR", ".cache")
 
 
@@ -130,7 +130,9 @@ ABSOLUTE RULES
 - "min"/"max": only the minimum/maximum amounts printed in the TDS composition table for that same line (active, or sub). Otherwise null. NEVER calculate them (no ±20%, no tolerance or percentage applied to the amount).
 - "page": the PAGE number where the ingredient's formula row appears.
 - "nrv_basis": read the footnote / column header that says what the %NRV column is calculated for. "for the daily dose" -> "per_daily_dose"; "per capsule / per sachet / per unit" -> "per_unit"; nothing stated -> "unknown". "nrv_note": that phrase, short and verbatim. Report each "nrv" exactly as printed (do NOT convert it).
-- "daily_dose_units": the number of units per day from the TDS daily dose row (e.g. "Capsulas por día 2" -> 2).
+- "daily_dose_units": the number of DOSE units per day from the TDS daily dose row (e.g. "Capsulas por día 2" -> 2, "2 gotas // 2 drops" -> 2).
+- "dosage_form" = the DOSE unit the composition table is expressed per (Capsule, Tablet, Sachet, Drop, mL...): read it from the column header ("mg/caps", "mg/drop", "mg/sachet"...). "package_unit" = what "quantity_per_package" counts (Capsule, Sachet, Bottle, Vial...). They are the same for capsules/tablets/sachets, but for a liquid in a bottle the dose unit is e.g. "Drop" and the package unit is "Bottle" with quantity_per_package = number of bottles.
+- "unit_weight_value" = weight of ONE dose unit (the composition TOTAL per dose unit). "weight_tolerance_percent" ONLY if the TDS prints a ± tolerance for that same weight. A tolerance printed for a different weight (e.g. the fill weight of a whole bottle "8745,00 ± 7,5%" while the dose unit is a drop) does NOT apply -> null.
 - "name": the product name only. Ignore stray cells next to it (such as a lone "0").
 - Report contradictions between pages in "conflicts".
 - "micro": microbiological specification lines. Write limits in English like "Not more than 10^6 cfu/g" (use the superscript digit, e.g. 10⁶) or "Should be absent in 25 g". Unit "ufc" means cfu.
@@ -142,7 +144,7 @@ ABSOLUTE RULES
 - "qc" text in English only: translate Spanish words (e.g. "peso medio" -> "average weight").
 
 JSON SHAPE (use null for anything missing)
-{"product":{"name":str,"quantity_per_package":number,"dosage_form":str(singular, e.g. "Capsule","Sachet"),"format":str(e.g. "Capsule 00","Powder"),
+{"product":{"name":str,"quantity_per_package":number,"package_unit":str(singular, e.g. "Capsule","Bottle"),"dosage_form":str(singular dose unit, e.g. "Capsule","Sachet","Drop"),"format":str(e.g. "Capsule 00","Powder"),
  "denomination":str(e.g. "Food supplement"),"unit_weight_value":number,"unit_weight_unit":str,"weight_tolerance_percent":number,
  "nrv_basis":"per_daily_dose"|"per_unit"|"unknown","nrv_note":str,"net_content":str(e.g. "19.5 g"),"net_content_labeling":str(e.g. "18 g"),"shelf_life":str(e.g. "3 years"),"storage":str,"daily_dose_units":number,
  "primary":{"type":str,"material":str,"color":str,"dimensions":str,"closure_type":str,"closure_material":str,"closure_color":str,"protective_filling":str},
@@ -344,7 +346,8 @@ READONLY = ["row_id", "page", "source_text", "needs_review", "review_reason"]
 
 PRODUCT_GROUPS = {
     "Core (COC + FPS)": [("name", "Product name (as in TDS)"), ("display_name", "Name used in documents"),
-                         ("quantity", "Quantity per package"), ("dosage_form", "Dosage form (singular)"),
+                         ("quantity", "Quantity per package"), ("package_unit", "Package unit (what the quantity counts, e.g. Bottle)"),
+                         ("dosage_form", "Dose unit / dosage form (singular, e.g. Capsule, Drop)"),
                          ("unit_weight_value", "Dosage form weight"), ("unit_weight_unit", "Weight unit"),
                          ("tolerance", "Weight tolerance (%)")],
     "NRV (COC)": [("nrv_basis", "NRV basis: per_daily_dose or per_unit"), ("nrv_note", "NRV note found in the TDS")],
@@ -372,7 +375,7 @@ def clean_product_name(raw, strip_formula=True):
     for _ in range(4):
         before = s
         s = " ".join(t for t in s.split() if not re.fullmatch(r"0+", t))  # a lone 0 is never part of a name
-        s = re.sub(r"\s+(sachets?|capsules?|caps|tablets?|softgels?)$", "", s, flags=re.I)
+        s = re.sub(r"\s+(sachets?|capsules?|caps|tablets?|softgels?|droppers?|drops|bottles?|vials?)$", "", s, flags=re.I)
         if strip_formula:
             s = re.sub(r"\s+formula$", "", s, flags=re.I)
         s = s.strip()
@@ -391,6 +394,7 @@ def to_frames(data, all_pages, strip_formula=True):
     product = {
         "name": p.get("name"), "display_name": clean_product_name(p.get("name"), strip_formula),
         "quantity": p.get("quantity_per_package"), "dosage_form": p.get("dosage_form"),
+        "package_unit": p.get("package_unit") or p.get("dosage_form"),  # older answers have no package unit
         "unit_weight_value": p.get("unit_weight_value"), "unit_weight_unit": p.get("unit_weight_unit"),
         "tolerance": p.get("weight_tolerance_percent"),
         "denomination": p.get("denomination"), "format": p.get("format"), "net_content": p.get("net_content"),

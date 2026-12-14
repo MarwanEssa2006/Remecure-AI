@@ -321,6 +321,65 @@ def fix_signature(doc, name_marker="Andersen"):
             p = Paragraph(el, name_p._parent)
             p.paragraph_format.keep_with_next = True
             p.paragraph_format.keep_together = True
+    _reserve_signature_space(doc, name_p)
+
+
+SIGNATURE_SPACE_MARK = "RemecureSignatureSpace"
+TEXT_LINE_EMU = 190500  # ~15 pt: one line of the 12 pt signatory text
+# The templates' own layout lets the stamp reach a little into the bottom margin; only a clear overflow (cut-off stamp,
+# stamp over the footer) moves the signature block to the next page.
+SIGNATURE_OVERHANG_EMU = 228600  # 18 pt
+
+
+def _visible_bottom_fraction(blob):
+    """Share of the picture height down to its last non-transparent pixel (signature PNGs have a lot of empty space)."""
+    try:
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(blob))
+        if im.mode not in ("RGBA", "LA") and "transparency" not in im.info:
+            return 1.0
+        alpha = im.convert("RGBA").split()[-1]
+        box = alpha.point(lambda a: 255 if a >= 64 else 0).getbbox()  # faint anti-alias / shadow pixels do not count
+        return box[3] / im.height if box else 1.0
+    except Exception:
+        return 1.0
+
+
+def _reserve_signature_space(doc, name_p):
+    """The signature picture floats below the signatory's name, so the text flow does not 'see' it: near the end of a page
+    it was drawn over the footer or cut off (live QA, FPS of a liquid product). An invisible spacer paragraph of the
+    picture's visible height is added under the name/title lines and kept with them, so the whole block moves to the next
+    page when it does not fit."""
+    anchors = [a for a in xp(name_p._p, ".//wp:anchor") if a.get("behindDoc") != "1"]
+    if not anchors:
+        return
+    a = anchors[0]
+    try:
+        off = int(xp(a, "./wp:positionV/wp:posOffset/text()")[0])
+        cy = int(a.find(qn("wp:extent")).get("cy"))
+        blob = doc.part.related_parts[xp(a, ".//a:blip/@r:embed")[0]].blob
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        return
+    title = name_p._p.getnext()
+    if title is None or title.tag != qn("w:p"):
+        return
+    space = off + int(cy * _visible_bottom_fraction(blob)) - 2 * TEXT_LINE_EMU - SIGNATURE_OVERHANG_EMU  # below name+title
+    if space <= 0:
+        return
+    spacer = OxmlElement("w:p")
+    title.addnext(spacer)
+    for tag in ("w:bookmarkStart", "w:bookmarkEnd"):
+        bm = OxmlElement(tag)
+        bm.set(qn("w:id"), "770077")
+        if tag == "w:bookmarkStart":
+            bm.set(qn("w:name"), SIGNATURE_SPACE_MARK)
+        spacer.append(bm)
+    pf = Paragraph(spacer, name_p._parent).paragraph_format
+    pf.space_before, pf.space_after = Pt(0), Pt(0)
+    pf.line_spacing = Pt(space / 12700)  # exact height (EMU -> pt)
+    pf.keep_together = True
+    Paragraph(title, name_p._parent).paragraph_format.keep_with_next = True
 
 
 def apply_signatory(doc, name_marker, name=None, title=None):
@@ -344,7 +403,8 @@ def _is_blank_p(el):
     """Empty paragraph that can be dropped. A paragraph carrying a section break (w:sectPr: page setup, header and
     footer of the section, as in the COA template) is never blank."""
     return (el.tag == qn("w:p") and not "".join(xp(el, ".//w:t/text()")).strip()
-            and not xp(el, ".//w:drawing | .//mc:AlternateContent | .//w:pict | ./w:pPr/w:sectPr"))
+            and not xp(el, ".//w:drawing | .//mc:AlternateContent | .//w:pict | ./w:pPr/w:sectPr")
+            and not xp(el, f".//w:bookmarkStart[@w:name='{SIGNATURE_SPACE_MARK}']"))  # space reserved for the signature
 
 
 def _only_floating_drawings(el):

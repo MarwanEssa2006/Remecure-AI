@@ -5,6 +5,7 @@ TDS PDF -> Gemini extraction -> validation -> human review -> COC, FPS and COA (
 COA: specifications come from the TDS; the Result column only holds results typed in from the batch lab report.
 
 Files that must sit together:  app.py common.py extract.py validate.py docx_utils.py doc_config.py coc.py fps.py coa.py
+  Shipping Document Editor (sidebar "Tool"): shipping_ui.py shipping_pdf.py assets/remecure_logo.jpg (needs PyMuPDF)
 PDF download needs LibreOffice (Colab: !apt-get -qq install -y libreoffice-writer fonts-crosextra-carlito ;
   Windows: install LibreOffice, found automatically in Program Files)
 Pending company settings (signatory, COC statements): doc_config.py
@@ -38,6 +39,7 @@ TEMPLATES = {
     "coa": ("COA template (.docx)", ["COA_Template.docx", "COA_Template 1.docx", "coa_template.docx"]),
 }
 KINDS = ("coc", "fps", "coa")
+TOOLS = ("COC / FPS / COA Generator", "Shipping Document Editor")
 
 
 def load_templates(sidebar):
@@ -105,7 +107,7 @@ def run_extraction(pdf, send_all, use_cache, strip_formula):
                     "product": product, "frames": frames, "conflicts": conflicts, "file": pdf.name,
                     "footnote": find_reg_footnote(pages)}
         for kind in KINDS:
-            for suffix in ("docx", "notes", "pdf", "pdf_err", "preview"):
+            for suffix in ("docx", "notes", "pdf", "pdf_err", "preview", "sig"):
                 ss.pop(f"{kind}_{suffix}", None)
         status.update(label=f"Done in {time.time() - t0:.1f}s" + (" (from cache)" if from_cache else f" - answered by {used}"),
                       state="complete")
@@ -113,6 +115,10 @@ def run_extraction(pdf, send_all, use_cache, strip_formula):
 
 def main():
     st.set_page_config(page_title="Remecure AI - COC + FPS + COA Generator", layout="wide")
+    if st.sidebar.radio("Tool", TOOLS, key="tool") == TOOLS[1]:
+        from shipping_ui import render_shipping_editor  # imported only here: the COC/FPS/COA flow never loads it
+        render_shipping_editor()
+        return
     st.title("Remecure AI - COC + FPS + COA Generator")
     st.caption("One TDS -> one extraction -> review -> Certificate of Composition, Finished Product Specification and "
                "Certificate of Analysis.")
@@ -123,7 +129,7 @@ def main():
         load_templates(st.sidebar)
         key = get_api_key()
         if key:
-            st.success(f"GEMINI_API_KEY found ({key[:4]}..., {len(key)} characters)")  # validity is shown by the first call
+            st.success("GEMINI_API_KEY found")  # never show any part of the key on a public page
         else:
             st.error("GEMINI_API_KEY not found (.env or Colab Secrets).")
         st.caption(f"Model: {MODEL}")
@@ -154,7 +160,7 @@ def main():
         with st.expander(group, expanded=(gi == 0)):
             cols = st.columns(3)
             for i, (key, label) in enumerate(fields):
-                product[key] = cols[i % 3].text_input(label, value=ex["product"][key], key=f"p_{key}_{xid}")
+                product[key] = cols[i % 3].text_input(label, value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
 
     # ---- ingredient tables
     cfg_num = st.column_config.NumberColumn
@@ -273,7 +279,7 @@ def main():
             st.caption("No COA-specific issues.")
 
     # ---- original vs corrected
-    changes = [f"Product [{k}]: '{ex['product'][k]}' -> '{product[k]}'" for k in PRODUCT_KEYS if not same(ex["product"][k], product[k])]
+    changes = [f"Product [{k}]: '{ex['product'].get(k, '')}' -> '{product[k]}'" for k in PRODUCT_KEYS if not same(ex["product"].get(k, ""), product[k])]
     changes += diff_frames("Active", ex["frames"]["actives"], actives)
     changes += diff_frames("Sub-component", ex["frames"]["subs"], subs)
     changes += diff_frames("Excipient", ex["frames"]["excipients"], excs)
@@ -297,6 +303,9 @@ def main():
     # ---- generate
     st.subheader("5. Generate documents")
     reviewed = st.checkbox("I reviewed all warnings and the data matches the TDS", key=f"rev_{xid}")
+    # Fingerprint of everything that goes into the documents: a document generated from other data is never offered.
+    data_sig = hashlib.sha1(json.dumps({"data": report["corrected"], "resolutions": resolutions, "coa": coa_results},
+                                       sort_keys=True, default=str).encode()).hexdigest()
     safe = re.sub(r"[^A-Za-z0-9]+", "_", clean(product["display_name"]) or "product")
     stamp = f"{datetime.date.today():%Y%m%d}"
     docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -315,7 +324,7 @@ def main():
                     data, notes = build_fps(ss["tpl_fps"], product, actives, subs, micro)
                 else:
                     data, notes = build_coa(ss["tpl_coa"], product, actives, subs, micro, qc, coa_results, ex["pages"])
-                ss[f"{kind}_docx"], ss[f"{kind}_notes"] = data, notes
+                ss[f"{kind}_docx"], ss[f"{kind}_notes"], ss[f"{kind}_sig"] = data, notes, data_sig
                 for suffix in ("pdf", "pdf_err", "preview"):
                     ss.pop(f"{kind}_{suffix}", None)
                 try:
@@ -330,7 +339,10 @@ def main():
                         ss.pop(f"{kind}_preview", None)
             except Exception as e:
                 col.error(f"Could not generate the {kind.upper()}: {e}")
-        if f"{kind}_docx" in ss:
+        if f"{kind}_docx" in ss and (ss.get(f"{kind}_sig") != data_sig or blocked):
+            col.warning(f"The data changed after this {kind.upper()} was generated, or it now has critical issues. "
+                        "The old file is no longer offered - fix any issues and click Generate again.")
+        elif f"{kind}_docx" in ss:
             b1, b2 = col.columns(2)
             b1.download_button(f"Download {kind.upper()} (.docx)", ss[f"{kind}_docx"], mime=docx_mime,
                                file_name=f"{kind.upper()}_{safe}_{stamp}.docx", key=f"dl_{kind}")

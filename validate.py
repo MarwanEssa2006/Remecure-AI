@@ -3,9 +3,10 @@
 Severity:  CRITICAL -> blocks generation (missing core data, unsupported values, UNRESOLVED CONFLICTS)
            WARNING  -> must be reviewed (reviewer ticks 'I reviewed all warnings')
            INFO     -> for information only"""
+import math
 import re
 
-from common import UNIT_TO_MG, clean, fmt_num, in_numbers, norm, numbers_in, same, to_float
+from common import UNIT_TO_MG, clean, fmt_num, in_numbers, norm, numbers_in, package_unit, same, to_float
 from extract import PRODUCT_GROUPS, READONLY, _overlap, _tokens, build_rows, conflict, tds_tokens, wording_in_tds
 
 # FPS fields: if the TDS does not give them they are simply left blank (never a blocker).
@@ -14,6 +15,8 @@ FIELD_LABELS = {k: label for items in PRODUCT_GROUPS.values() for k, label in it
 HEAVY_METALS = ("lead", "cadmium", "mercury")
 
 
+SPANISH_RE = re.compile(r"\b(ra[ií]z|extracto|seco|[áa]cidos?|celulosa|di[oó]xido|estearato|c[áa]psula|vegetal|agente|"
+                        r"polisac[áa]ridos|adenosina|manitol|whitan[óo]lidos)\b", re.I)
 OWN_DOCUMENT_RE = re.compile(r"certificate\s+of\s+(composition|analysis)|finished\s+product\s+specification")
 TDS_TITLE_RE = re.compile(r"technical\s*data\s*sheet|ficha\s+t[eé]cnica|\btds\b|product\s+data\s+sheet|specification\s+sheet")
 
@@ -30,10 +33,11 @@ def _mg(amount, unit):
 
 def _mass_mg(text):
     """'19,50 g' / '19.5 g' -> 19500.0 (mg); None if no '<number> <mass unit>' in the text."""
-    m = re.search(r"(\d[\d.,]*)\s*(mg|g|kg|mcg|µg|μg|ug)\b", clean(text), flags=re.I)
+    m = re.search(r"(\d[\d.,]*)\s*(mg|gr|g|kg|mcg|µg|μg|ug)(?![a-z])", clean(text), flags=re.I)
     if not m:
         return None
-    return _mg(m.group(1), m.group(2).lower())
+    unit = m.group(2).lower()
+    return _mg(m.group(1), "g" if unit == "gr" else unit)  # '8,75 gr/ut' (TDS spelling of grams)
 
 
 def detect_conflicts(product, actives, subs, excs):
@@ -58,9 +62,11 @@ def detect_conflicts(product, actives, subs, excs):
         if skipped == 0 and abs(total - w_mg) > max(0.005 * w_mg, 1.0):  # formula components must add up (rounding only)
             add("Composition", f"Listed ingredients sum to {fmt_num(total)} mg but the dosage form weight is {fmt_num(w_mg)} mg")
 
-    # 2. net content vs. units per package x unit weight
+    # 2. net content vs. units per package x unit weight - only when the package counts dose units (30 capsules); a
+    #    bottle of drops cannot be checked this way (its net content is not 1 x the weight of one drop)
     q, net = to_float(product.get("quantity")), _mass_mg(product.get("net_content"))
-    if w_mg and q and net and abs(q * w_mg - net) > 0.02 * net:
+    same_unit = norm(package_unit(product)) == norm(product.get("dosage_form"))
+    if same_unit and w_mg and q and net and abs(q * w_mg - net) > 0.02 * net:
         add("Net content", f"{fmt_num(q)} units x {fmt_num(w_mg)} mg = {fmt_num(q * w_mg / 1000)} g, but net content is "
                            f"'{clean(product.get('net_content'))}'")
 
@@ -111,7 +117,10 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
     # --- the source must be the supplier TDS, not a document generated from it (no circular / untraceable sources)
     first = (pages[0]["text"] if pages else "").lower()
     every = " ".join(page_corpus(p) for p in pages).lower()
-    if OWN_DOCUMENT_RE.search(first) and not TDS_TITLE_RE.search(first):
+    # Our own documents: COC/FPS/COA title at the TOP of page 1, or anywhere on page 1 together with the Remecure footer.
+    # (A supplier TDS that merely mentions 'certificate of analysis' further down page 1 is not one of them.)
+    own_doc = OWN_DOCUMENT_RE.search(first[:400]) or (OWN_DOCUMENT_RE.search(first) and "remecure.com" in first)
+    if own_doc and not TDS_TITLE_RE.search(first):
         add("CRITICAL", "Source document", "The uploaded PDF is a Certificate of Composition / Analysis or a Finished Product "
                                            "Specification, not a supplier TDS - documents must be generated from the TDS")
     elif not TDS_TITLE_RE.search(every):
@@ -146,12 +155,41 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
             add("CRITICAL", where, f"Function '{f}' is not stated in the TDS - functions must come from the TDS only "
                                    "(clear it or correct it to the TDS wording)")
 
+    def check_tolerance_owner():
+        """Live QA (liquid): the TDS printed '8745,00 ± 7,5%' for the bottle fill weight and the model attached ±7.5% to the
+        34.98 mg drop - the documents then showed an invented range for one drop. A tolerance is accepted only if some TDS
+        line with that '± tolerance' does not name a clearly different weight."""
+        w, t = to_float(product.get("unit_weight_value")), to_float(product.get("tolerance"))
+        if not w or t is None:
+            return
+        has_tol = lambda ln: ("±" in ln or "+/-" in ln) and in_numbers(t, numbers_in(ln))
+        # Table rows keep the tolerance together with the weight it belongs to; loose text lines such as
+        # '18/20 ---- peso medio ± 7,5%' do not say which weight they belong to, so tables are used when they have it.
+        tol_lines = [" ".join(r) for p in pages for tb in p["tables"] for r in tb if has_tol(" ".join(r))] or \
+                    [ln for p in pages for ln in p["text"].splitlines() if has_tol(ln)]
+        if not tol_lines:
+            return  # the plain 'tolerance not in the TDS' check covers this case
+        for ln in tol_lines:
+            stripped = re.sub(r"\d+\s*/\s*\d+", " ", ln)  # '18/20 ---- peso medio ± 7,5%' is a sampling rule, not a weight
+            weights = [n for n in numbers_in(stripped) if n >= 1 and not math.isclose(n, t, rel_tol=1e-6)
+                       and not math.isclose(n, t * 10, rel_tol=1e-6)]  # '7,5' is also read as 75
+            if not weights or any(0.5 * w <= n <= 1.5 * w for n in weights):
+                return  # a line where the tolerance stands alone or next to this unit weight
+        where_txt = re.sub(r"\s+", " ", tol_lines[0]).strip()
+        add("CRITICAL", "Product", f"The ±{fmt_num(t)}% tolerance belongs to another weight in the TDS ('…{where_txt[-60:]}'), "
+                                   f"not to the unit weight {fmt_num(w)} {clean(product.get('unit_weight_unit'))} - clear the "
+                                   "tolerance (the weight is then printed without a range) or correct the unit weight")
+
     def check_doc_name(where, r):
         """The printed name may only shorten / re-case the TDS name, never add words (also catches a stale name after
         the TDS name was corrected)."""
         d = clean(r.get("doc_name"))
         if d and wording_in_tds(d, _tokens(r.get("name"))) < 1.0:
             add("WARNING", where, f"Name printed in the documents ('{d}') has words that are not in the TDS name - check it")
+        printed = d or clean(r.get("name"))
+        if SPANISH_RE.search(printed):  # live QA: the fallback model returned the Spanish half of 'ES // EN' lines
+            add("WARNING", where, f"Name printed in the documents looks Spanish ('{printed[:60]}') - the TDS lines are "
+                                  "'ES // EN': use the English half")
 
     def check_limits(where, r):
         """Assay limits must be the TDS values exactly - never derived (no automatic ±20%). They must be printed
@@ -193,7 +231,9 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
             ("unit_weight_unit", "Weight unit"), ("tolerance", "Weight tolerance")]
     for key, label in core:
         v = clean(product.get(key))
-        if not v:
+        if not v and key == "tolerance":  # a drop / a dose of liquid often has no tolerance of its own
+            add("WARNING", "Product", "No weight tolerance for the unit weight - the weight is printed without a ± range")
+        elif not v:
             add("CRITICAL", "Product", f"{label} is missing")
         elif key in ("quantity", "unit_weight_value", "tolerance"):
             f = to_float(v)
@@ -201,6 +241,8 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
                 add("CRITICAL", "Product", f"{label} must be a positive number")
             else:
                 check_amount("Product", f, label)
+
+    check_tolerance_owner()
 
     if re.search(r"(?<!\S)0+(?!\S)", clean(product.get("display_name"))):
         add("CRITICAL", "Product", "The name used in documents contains a stray '0' - remove it")
