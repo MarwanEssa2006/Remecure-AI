@@ -87,7 +87,8 @@ def render_shipping_editor():
                 st.error(e)
         else:
             try:
-                ss["ship_out"] = (_sig(values), generate(src, values))
+                merges = []
+                ss["ship_out"] = (_sig(values), generate(src, values, merges), merges)
             except ShippingDocError as e:
                 ss["ship_out"] = None
                 st.error(f"Generation failed: {e}")
@@ -100,6 +101,9 @@ def render_shipping_editor():
         return
     st.subheader("5. Preview and download")
     st.success("PDF generated. The uploaded original was not modified.")
+    if len(out) > 2 and out[2]:
+        st.info("The consignee box was full, so short address lines were joined to fit: "
+                + "; ".join(f"'{m}'" for m in out[2]) + ". Check the preview; edit the lines above if you prefer another split.")
     name = os.path.splitext(up.name)[0] + "_Remecure.pdf"
     st.download_button("Download PDF", out[1], file_name=name, mime="application/pdf", type="primary")
     for i, png in enumerate(render_pages(out[1]), 1):

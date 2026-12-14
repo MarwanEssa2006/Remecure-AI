@@ -384,8 +384,15 @@ def _redact(page, rect):
     page.add_redact_annot(pymupdf.Rect(r.x0 - 0.5, r.y0 + inset, r.x1 + 0.5, r.y1 - inset), fill=None, cross_out=False)
 
 
-def generate(pdf_bytes, values):
-    """Return the edited PDF bytes. The input bytes are never modified. Raises ShippingDocError."""
+def _is_phone(line):
+    """Phone / fax lines stay on their own line when lines are merged."""
+    return len(re.findall(r"\d", line)) >= 6 and bool(re.search(r"(?i)^\s*(tlf|tel|phone|mob|fax|\+|\d)", line))
+
+
+def generate(pdf_bytes, values, merges=None):
+    """Return the edited PDF bytes. The input bytes are never modified. Raises ShippingDocError.
+    If the consignee box is full, short neighbouring address lines are joined; each joined line is appended to `merges`."""
+    merges = [] if merges is None else merges
     errors = validate_values(values)
     if errors:
         raise ShippingDocError(" ".join(errors))
@@ -415,24 +422,39 @@ def generate(pdf_bytes, values):
         nsize = _span_style(filled, True) or _span_style(filled, False)
         rsize = _span_style(filled, False) or nsize
         lead = _leading(filled)
-        rows = []
-        for s in _clean_lines(values.consignee_name):
-            rows += [(bold, nsize, w) for w in _wrap(s, bold, nsize, width)]
-        for s in _clean_lines(values.consignee_lines):
-            rows += [(regular, rsize, w) for w in _wrap(s, regular, rsize, width)]
-        if (values.email or "").strip():
-            rows += [(regular, rsize, w) for w in _wrap(f"{EMAIL_PREFIX} {values.email.strip()}", regular, rsize, width)]
-        baseline = filled[0].spans[0]["origin"][1]
-        placed = []
-        for i, (face, size, text) in enumerate(rows):
-            if i:
-                baseline += size * lead
-            placed.append((face, size, text, baseline))
-        bottom = placed[-1][3] + rows[-1][1] * 0.212
-        if bottom > cell.y1 - 0.5:
-            fit = sum(1 for p in placed if p[3] + p[1] * 0.212 <= cell.y1 - 0.5)
-            raise ShippingDocError(f"Consignee block is too long: {len(rows)} lines after wrapping, only {fit} fit in the box. "
-                                   "Shorten or merge lines.")
+        first_baseline, limit = filled[0].spans[0]["origin"][1], cell.y1 - 0.5
+
+        def layout(addr):
+            rows = []
+            for s in _clean_lines(values.consignee_name):
+                rows += [(bold, nsize, w) for w in _wrap(s, bold, nsize, width)]
+            for s in addr:
+                rows += [(regular, rsize, w) for w in _wrap(s, regular, rsize, width)]
+            if (values.email or "").strip():
+                rows += [(regular, rsize, w) for w in _wrap(f"{EMAIL_PREFIX} {values.email.strip()}", regular, rsize, width)]
+            placed, baseline = [], first_baseline
+            for i, (face, size, text) in enumerate(rows):
+                if i:
+                    baseline += size * lead
+                placed.append((face, size, text, baseline))
+            return placed
+
+        fits = lambda placed: placed[-1][3] + placed[-1][1] * 0.212 <= limit
+        addr = _clean_lines(values.consignee_lines)
+        placed = layout(addr)
+        while not fits(placed):  # box full: join the two shortest neighbouring address lines that still fit one line
+            pairs = [(regular.width(f"{a} {b}", rsize), i) for i, (a, b) in enumerate(zip(addr, addr[1:]))
+                     if not (_is_phone(a) or _is_phone(b)) and regular.width(f"{a} {b}", rsize) <= width]
+            if not pairs:
+                break
+            i = min(pairs)[1]
+            addr = addr[:i] + [f"{addr[i]} {addr[i + 1]}"] + addr[i + 2:]
+            merges.append(addr[i])
+            placed = layout(addr)
+        if not fits(placed):
+            fit = sum(1 for p in placed if p[3] + p[1] * 0.212 <= limit)
+            raise ShippingDocError(f"Consignee block is too long: {len(placed)} lines, only {fit} fit in the box "
+                                   "(short address lines were already merged). Shorten the text.")
 
         # --- characters the font cannot draw
         bad = set(tface.missing(ttext)) | set(regular.missing(COMPANY_NAME))
