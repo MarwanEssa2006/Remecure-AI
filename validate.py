@@ -480,6 +480,8 @@ _CORE_LABELS = {"Product name": "name", "Name used in documents": "display_name"
 _TABLES = {"Active": "Active ingredients", "Sub-component": "Standardized compounds / sub-components",
            "Excipient": "Excipients", "Micro": "Microbiological specification (FPS)",
            "COA QC": "Quality-control parameters (COA)"}
+TABLE_KEYS = {"Active": "actives", "Sub-component": "subs", "Excipient": "excipients", "Micro": "micro", "COA QC": "qc"}
+_LABEL_TO_KEY = {label: k for k, label in FIELD_LABELS.items()}
 
 
 def field_location(key):
@@ -489,14 +491,16 @@ def field_location(key):
 
 
 def how_to_fix(flag):
-    """{'location', 'action', 'field'} for a validation flag. 'field' = product field key when the fix is in a product
-    box (the app opens that section)."""
+    """{'location', 'action', 'field', 'table', 'row', 'columns'} for a validation flag.
+    'field' = product field key when the fix is in a product box; 'table' / 'row' / 'columns' = the table cells to edit.
+    The app puts an input for exactly that field / those cells under the message."""
     where, issue = clean(flag.get("where")), clean(flag.get("issue"))
     loc = lambda k: {"location": field_location(k), "field": k}
 
     def row(kind, name, column, action):
         table = _TABLES.get(kind, kind)
-        return {"location": f"3. Review > table '{table}' > row '{name}' > column '{column}'", "action": action, "field": None}
+        return {"location": f"3. Review > table '{table}' > row '{name}' > column '{column}'", "action": action, "field": None,
+                "table": TABLE_KEYS.get(kind), "row": name, "columns": [c.strip() for c in column.split("/")]}
 
     if where == "Source document":
         return {"location": "1. Upload the TDS (PDF)", "field": None,
@@ -522,6 +526,16 @@ def how_to_fix(flag):
             return {**loc("daily_dose"), "action": "Type the number of units per day from the TDS daily-dose row (e.g. 2)."}
         return {**loc("nrv_basis"), "action": "Type per_daily_dose (if the TDS footnote says %NRV is for the daily dose) or "
                                               "per_unit (if it is per capsule / sachet / unit)."}
+    if where in ("Product evidence", "Heavy metals") and "'" in issue:
+        label = issue.split(" '")[0]
+        if label in _LABEL_TO_KEY:
+            k = _LABEL_TO_KEY[label]
+            act = ("Check the value against the TDS and correct it. If the TDS really does not print it, clear the box."
+                   if where == "Product evidence" else "Clear the box unless it is a company-approved specification.")
+            return {**loc(k), "action": act}
+    if where == "Product" and issue.startswith("No weight tolerance"):
+        return {**loc("tolerance"), "action": "Type the ± tolerance printed for ONE unit in the TDS (e.g. 7.5), or leave it "
+                                              "empty if the TDS has none."}
     if where == "Actives" and "No active" in issue:
         return {"location": "3. Review > table 'Active ingredients'", "field": None,
                 "action": "Add the active ingredients from the TDS formula table (+ button at the bottom of the table)."}
@@ -549,6 +563,24 @@ def how_to_fix(flag):
         if issue.startswith("Limits"):
             return row(kind, name, "min_amount / max_amount", "Type the min / max printed for THIS ingredient in the TDS "
                                                               "composition table, or leave both empty. Never calculate them.")
+        if issue.startswith("Amount ") and ("same PDF row" in issue or "does not appear" in issue):
+            return row(kind, name, "amount", "Check the amount against the TDS formula row and correct it.")
+        if issue.startswith("%NRV ") and "does not appear" in issue:
+            return row(kind, name, "nrv_percent", "Check the %NRV against the TDS and correct it (or clear it).")
+        if "could not be located" in issue:
+            col = "parameter" if kind == "COA QC" else "name"
+            return row(kind, name, col, "Check the spelling against the TDS (copy it exactly as printed).")
+        if issue.startswith("Name printed in the documents"):
+            return row(kind, name, "doc_name", "Make it a shortened / re-cased version of the TDS name in English, "
+                                               "without words that are not in the TDS.")
+        if issue == "Limit is empty":
+            return row(kind, name, "limit", "Type the limit printed in the TDS (e.g. 'Not more than 10⁴ cfu/g').")
+        if issue == "Specification is empty":
+            return row(kind, name, "specification", "Type the specification printed in the TDS, or delete the row.")
+        if issue.startswith("Model asked for review"):
+            return row(kind, name, "name / amount / unit", "The model was not sure about this row: check it against the TDS.")
+        if issue.startswith("Neither amount"):
+            return row(kind, name, "amount / standardization", "Type the amount or the standardization printed in the TDS.")
         if issue.startswith("Parent"):
             return row(kind, name, "parent", "Type the parent's name exactly as in the 'Active ingredients' table "
                                              "(copy it), or delete this row.")
@@ -558,11 +590,12 @@ def how_to_fix(flag):
     m = re.match(r"COA result: (.*?) - (.*)", where)
     if m:
         loc_coa = f"3. Review > 'COA analytical results' > row '{m.group(2)}'"
+        coa = {"field": None, "coa_test": (m.group(1), m.group(2))}
         if "no lab report reference" in issue:
-            return {"location": loc_coa + " > column 'lab_reference'", "field": None,
+            return {**coa, "location": loc_coa + " > column 'lab_reference'", "coa_column": "reference",
                     "action": "Type the lab report number of the batch analysis, or clear the result."}
         if "specification limit itself" in issue:
-            return {"location": loc_coa + " > column 'result'", "field": None,
+            return {**coa, "location": loc_coa + " > column 'result'", "coa_column": "result",
                     "action": "Type the value measured on the batch (from the lab report), not the specification."}
     if where.startswith("TDS page"):
         return {"location": "The TDS itself", "field": None,

@@ -29,7 +29,7 @@ from coa import build_coa, coa_statements, coa_tests
 from coc import build_coc
 from declarations import (build_hormone_free, build_registration, hormone_free_checks, parse_countries,
                           registration_countries)
-from common import clean, nrv_per_unit, same
+from common import clean, fmt_num, nrv_per_unit, same, to_float
 from docx_utils import docx_to_pdf
 from extract import (APP_DIR, FALLBACK_MODELS, MAX_TRIES, MODEL, PRODUCT_GROUPS, PRODUCT_KEYS, QC_COLS, READONLY, cached_extract,
                      conflict, find_reg_footnote, get_api_key, pages_to_prompt, product_evidence, read_pdf, redact, select_pages,
@@ -153,6 +153,71 @@ def with_fix_columns(flags):
     return pd.DataFrame(rows)
 
 
+NUMERIC_CELLS = {"amount", "nrv_percent", "min_amount", "max_amount"}
+
+
+def _write_cell(table, row_id, column, widget_key):
+    """An input of 'Needs your attention' changed: write the value into the extracted table itself, so the ingredient
+    tables, the checks and the documents all use it (and it stays after the message disappears)."""
+    ss = st.session_state
+    frame = ss["ex"]["frames"][table]
+    value = ss.get(widget_key)
+    if column in NUMERIC_CELLS:
+        value = to_float(value)
+    else:
+        frame[column] = frame[column].astype(object)
+        value = clean(value) or None
+    frame.loc[frame["row_id"] == row_id, column] = value
+
+
+def cell_inputs(h, tables, xid, rendered):
+    """Inputs for the table cells named by an issue (same value as in the ingredient tables)."""
+    df = tables.get(h["table"])
+    name_col = "parameter" if h["table"] == "qc" else "name"
+    hits = [] if df is None else [i for i, r in df.iterrows() if h["row"] in (clean(r.get(name_col)), clean(r.get("row_id")))]
+    rid = clean(df.loc[hits[0], "row_id"]) if hits else ""
+    if not rid:
+        st.caption(f"Where: {md_safe(h['location'])} - open 'Ingredient tables' below to edit this row.")
+        return
+    cols = [c for c in h["columns"] if c in df.columns]
+    for col, slot in zip(cols, st.columns(max(len(cols), 1))):
+        wkey_base = f"fx_{h['table']}_{rid}_{col}_{xid}"
+        if wkey_base in rendered:
+            slot.caption(f"'{col}': edit it in the box above.")
+            continue
+        rendered.add(wkey_base)
+        current = df.loc[hits[0], col]
+        shown = fmt_num(to_float(current)) if col in NUMERIC_CELLS and to_float(current) is not None else clean(current)
+        wkey = f"{wkey_base}_{hashlib.sha1(shown.encode()).hexdigest()[:6]}"  # new box whenever the value changes elsewhere
+        label = f"{col} - {h['row']}"
+        if col == "amount_basis":
+            opts = BASIS_OPTIONS if shown in BASIS_OPTIONS else [shown] + BASIS_OPTIONS
+            slot.selectbox(label, opts, index=opts.index(shown), key=wkey, on_change=_write_cell,
+                           args=(h["table"], rid, col, wkey))
+        else:
+            slot.text_input(label, value=shown, key=wkey, on_change=_write_cell, args=(h["table"], rid, col, wkey))
+
+
+def _write_coa(store, test_key, column, widget_key):
+    store.setdefault(test_key, {"result": "", "reference": ""})[column] = clean(st.session_state.get(widget_key))
+
+
+def coa_input(h, tests, store, xid, rendered):
+    section, test = h["coa_test"]
+    t = next((t for t in tests if t["section"] == section and t["test"] == test), None)
+    if t is None:
+        st.caption(f"Where: {md_safe(h['location'])}")
+        return
+    col = h["coa_column"]
+    current = clean((store.get(t["key"]) or {}).get(col))
+    wkey = f"fxcoa_{t['key']}_{col}_{xid}_{hashlib.sha1(current.encode()).hexdigest()[:6]}"
+    if wkey in rendered:
+        return
+    rendered.add(wkey)
+    st.text_input(f"{'lab report reference' if col == 'reference' else 'result'} - {test}", value=current, key=wkey,
+                  on_change=_write_coa, args=(store, t["key"], col, wkey))
+
+
 def md_safe(text):
     """User-supplied text (file names) shown in markdown widgets without being interpreted as markdown / links."""
     return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~])", r"\\\1", str(text))
@@ -200,78 +265,81 @@ def main():
         st.warning(f"The uploaded file '{md_safe(pdf.name)}' has not been extracted yet. Everything below still belongs to "
                    f"'{md_safe(ex['file'])}' - click '2. Extract data' to work on the new file.")
     st.subheader(f"3. Review - {md_safe(ex['file'])}")
-    st.caption(f"Pages sent to the model: {ex['sent']} (of {len(ex['pages'])})")
+    st.caption("Everything below is editable. Fix what is red, check what is orange, then generate.")
+    attention = st.container(border=True)  # filled at the end of the review, shown first
+    att_head, att_fields, att_conf, att_cells, att_other = (attention.empty(), attention.container(), attention.container(),
+                                                            attention.container(), attention.container())
 
-    # ---- product fields (grouped)
-    product = {}
-    bad_fields = ss.get(f"bad_fields_{xid}", set())  # product boxes named by a critical issue: their section opens
-    for gi, (group, fields) in enumerate(PRODUCT_GROUPS.items()):
-        with st.expander(group + ("  - fix needed here" if any(k in bad_fields for k, _ in fields) else ""),
-                         expanded=(gi == 0 or any(k in bad_fields for k, _ in fields))):
-            cols = st.columns(3)
-            for i, (key, label) in enumerate(fields):
-                product[key] = cols[i % 3].text_input(label, value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
+    # ---- product values. The ones with a problem in the last check are shown in 'Needs your attention' instead.
+    product, slots = {}, {}
+    focus = ss.get(f"focus_fields_{xid}", [])
+    for key in focus:
+        item = att_fields.container()
+        slots[key] = item.empty()
+        product[key] = item.text_input(FIELD_LABELS.get(key, key), value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
+    st.markdown("#### Product details")
+    for group, fields in PRODUCT_GROUPS.items():
+        rest = [(k, label) for k, label in fields if k not in focus]
+        if not rest:
+            continue
+        st.markdown(f"**{group}**")
+        cols = st.columns(4)
+        for i, (key, label) in enumerate(rest):
+            product[key] = cols[i % 4].text_input(label, value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
 
-    # ---- ingredient tables
-    cfg_num = st.column_config.NumberColumn
-    doc_name_col = st.column_config.TextColumn("name in documents", help="Printed in the COC/FPS. Proposed from the TDS name "
-                                               "(supplier codes and repeated functions removed); edit if needed.")
-    st.markdown("**Active ingredients** (top-level ingredient as formulated, per unit)")
-    actives = st.data_editor(
-        ex["frames"]["actives"], num_rows="dynamic", width="stretch", key=f"act_{xid}", disabled=READONLY,
-        column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"), "nrv_percent": cfg_num("nrv_percent"), "min_amount": cfg_num("min_amount"),
-                       "max_amount": cfg_num("max_amount"), "amount_basis": st.column_config.SelectboxColumn(options=BASIS_OPTIONS)})
-    st.markdown("**Standardized compounds / sub-components** (`parent` must match an active ingredient name)")
-    subs = st.data_editor(
-        ex["frames"]["subs"], num_rows="dynamic", width="stretch", key=f"sub_{xid}",
-        disabled=["row_id", "page", "source_text"],
-        column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"), "min_amount": cfg_num("min_amount"),
-                       "max_amount": cfg_num("max_amount")})
-    st.markdown("**Excipients**")
-    excs = st.data_editor(
-        ex["frames"]["excipients"], num_rows="dynamic", width="stretch", key=f"exc_{xid}", disabled=READONLY,
-        column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"),
-                       "amount_basis": st.column_config.SelectboxColumn(options=BASIS_OPTIONS)})
-    st.markdown("**Microbiological specification (FPS)**")
-    micro = st.data_editor(ex["frames"]["micro"], num_rows="dynamic", width="stretch", key=f"mic_{xid}",
-                           disabled=["row_id", "page", "source_text"])
-    st.markdown("**Quality-control parameters (COA)** - specifications printed in the TDS, never results")
-    qc_orig = ex["frames"].get("qc", pd.DataFrame(columns=QC_COLS))  # extractions made before the COA existed have none
-    qc = st.data_editor(qc_orig, num_rows="dynamic", width="stretch", key=f"qc_{xid}", disabled=["row_id", "page", "source_text"])
+    # ---- ingredient tables (all columns): only needed to add / delete rows or to check details
+    with st.expander("Ingredient tables - all values (open to add, delete or check rows)"):
+        cfg_num = st.column_config.NumberColumn
+        doc_name_col = st.column_config.TextColumn("name in documents", help="Printed in the COC/FPS. Proposed from the TDS "
+                                                   "name (supplier codes and repeated functions removed); edit if needed.")
+        st.markdown("**Active ingredients** (top-level ingredient as formulated, per unit)")
+        actives = st.data_editor(
+            ex["frames"]["actives"], num_rows="dynamic", width="stretch", key=f"act_{xid}", disabled=READONLY,
+            column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"), "nrv_percent": cfg_num("nrv_percent"),
+                           "min_amount": cfg_num("min_amount"), "max_amount": cfg_num("max_amount"),
+                           "amount_basis": st.column_config.SelectboxColumn(options=BASIS_OPTIONS)})
+        st.markdown("**Standardized compounds / sub-components** (`parent` must match an active ingredient name)")
+        subs = st.data_editor(
+            ex["frames"]["subs"], num_rows="dynamic", width="stretch", key=f"sub_{xid}",
+            disabled=["row_id", "page", "source_text"],
+            column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"), "min_amount": cfg_num("min_amount"),
+                           "max_amount": cfg_num("max_amount")})
+        st.markdown("**Excipients**")
+        excs = st.data_editor(
+            ex["frames"]["excipients"], num_rows="dynamic", width="stretch", key=f"exc_{xid}", disabled=READONLY,
+            column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"),
+                           "amount_basis": st.column_config.SelectboxColumn(options=BASIS_OPTIONS)})
+        st.markdown("**Microbiological specification (FPS)**")
+        micro = st.data_editor(ex["frames"]["micro"], num_rows="dynamic", width="stretch", key=f"mic_{xid}",
+                               disabled=["row_id", "page", "source_text"])
+        st.markdown("**Quality-control parameters (COA)** - specifications printed in the TDS, never results")
+        qc_orig = ex["frames"].get("qc", pd.DataFrame(columns=QC_COLS))  # extractions made before the COA existed have none
+        qc = st.data_editor(qc_orig, num_rows="dynamic", width="stretch", key=f"qc_{xid}", disabled=["row_id", "page", "source_text"])
+    tables = {"actives": actives, "subs": subs, "excipients": excs, "micro": micro, "qc": qc}
 
-    # ---- evidence for the product fields (located by Python in the PDF, recomputed on the reviewed values)
-    evidence = product_evidence(product, ex["pages"])
-    missing = sum(1 for e in evidence.values() if e["status"] == "not found")
-    with st.expander(f"Evidence for product fields ({len(evidence)} filled, {missing} not located in the TDS)"):
-        st.dataframe(pd.DataFrame([{"field": FIELD_LABELS.get(k, k), **e} for k, e in evidence.items()]),
-                     width="stretch", hide_index=True)
+    evidence = product_evidence(product, ex["pages"])  # located by Python in the PDF, recomputed on the reviewed values
 
-    # ---- conflicts (reported by the model + found by consistency rules): unresolved ones block generation
+    # ---- conflicts (model + consistency rules): unresolved ones block generation -> shown in 'Needs your attention'
     conflicts = [c if c.get("id") else conflict(c.get("field"), c.get("description"), "model") for c in ex["conflicts"]]
     conflicts += detect_conflicts(product, actives, subs, excs)
     resolutions = {}
-    st.markdown(f"**Conflicts ({len(conflicts)})** - fix the data, or record how each one was resolved")
-    if not conflicts:
-        st.caption("No conflicts found.")
     for c in conflicts:
         k = f"{xid}_{c['id']}"
-        with st.container(border=True):
+        with att_conf.container(border=True):
             origin = "reported by the model" if c["origin"] == "model" else "found by a consistency rule"
-            st.write(f"**{c['field'] or 'General'}** ({origin}): {c['description']}")
+            title = st.empty()
             note = st.text_input("Resolution (what you checked in the TDS and decided)", key=f"cfn_{k}")
             done = st.checkbox("Resolved", key=f"cfo_{k}")
             if done and clean(note):
                 resolutions[c["id"]] = clean(note)
-            elif done:
-                st.warning("Write a resolution note to resolve this conflict.")
-
-    if any(clean(x) for x in actives["nrv_percent"]):
-        with st.expander("%NRV: value in the TDS vs. value written in the COC (per 1 unit)", expanded=True):
-            prev = actives[["name", "nrv_percent"]].rename(columns={"nrv_percent": "NRV in TDS"}).copy()
-            prev["NRV per 1 unit (COC)"] = [nrv_per_unit(v, product["nrv_basis"], product["daily_dose"]) for v in actives["nrv_percent"]]
-            st.caption(f"NRV basis: {clean(product['nrv_basis']) or 'unknown'} | units per day: {clean(product['daily_dose']) or '?'} "
-                       "| per_daily_dose -> value / units per day; per_unit -> unchanged")
-            st.dataframe(prev[prev["NRV in TDS"].map(lambda v: clean(v) != "")], width="stretch", hide_index=True)
+                title.markdown(f":green[**Conflict resolved - {md_safe(c['field'] or 'General')}**] ({origin}): "
+                               f"{md_safe(c['description'])}")
+            else:
+                title.markdown(f":red[**Conflict - {md_safe(c['field'] or 'General')}**] ({origin}): {md_safe(c['description'])}  \n"
+                               "**What to do:** correct the value so the conflict disappears, OR write below what you checked "
+                               "in the TDS and what you decided, then tick 'Resolved'.")
+                if done:
+                    st.warning("Write a resolution note to resolve this conflict.")
 
     # ---- COA analytical results: typed by the reviewer from the batch lab report (never extracted, never calculated)
     tests = coa_tests(product, actives, subs, micro, qc)
@@ -296,20 +364,6 @@ def main():
     crit = [f for f in flags if f["severity"] == "CRITICAL"]
     warn = [f for f in flags if f["severity"] == "WARNING"]
     info = [f for f in flags if f["severity"] == "INFO"]
-    st.subheader("4. Validation")
-    fields_now = {h["field"] for h in map(how_to_fix, crit) if h.get("field")}
-    if fields_now != bad_fields:  # open the product sections that hold a critical field (one extra rerun)
-        ss[f"bad_fields_{xid}"] = fields_now
-        st.rerun()
-    if crit:
-        show_critical(crit, "critical issue(s) - nothing can be generated until they are fixed.")
-    else:
-        st.success("No critical issues.")
-    if warn:
-        st.warning(f"{len(warn)} warning(s) to review (they do not block; the table says where each one is).")
-        st.dataframe(with_fix_columns(warn), width="stretch", hide_index=True)
-    for f in info:
-        st.info(f"{f['where']}: {f['issue']}")
     coa_statements_list = []
     if "tpl_coa" in ss:  # the template's fixed declarations (read once per template)
         tpl_hash = hashlib.sha1(ss["tpl_coa"]).hexdigest()
@@ -321,9 +375,67 @@ def main():
         coa_statements_list = ss["coa_stmt"]
     coa_flags = validate_coa(product, tests, coa_results, qc, ex["pages"], coa_statements_list)
     coa_crit = [f for f in coa_flags if f["severity"] == "CRITICAL"]
-    n_coa_warn = sum(1 for f in coa_flags if f["severity"] == "WARNING")
+    hsf_flags = hormone_free_checks(product, actives, subs, excs, ex["pages"])
+    hsf_crit = [f for f in hsf_flags if f["severity"] == "CRITICAL"]
+
+    # ---- 'Needs your attention': every problem value with an input right under it
+    shown_warn = [f for f in warn if not f["issue"].startswith("Function not stated")]  # blank functions are normal
+    issues = [(f, how_to_fix(f), "") for f in crit if not f["where"].startswith("Conflict")]
+    issues += [(f, how_to_fix(f), " (blocks the COA only)") for f in coa_crit]
+    issues += [(f, how_to_fix(f), " (blocks the Hormones-Steroids Free Certificate only)") for f in hsf_crit]
+    issues += [(f, how_to_fix(f), "") for f in shown_warn]
+    new_focus = list(dict.fromkeys(h["field"] for _, h, _ in issues if h.get("field")))
+    if new_focus != focus:  # move the problem fields into the panel (one extra rerun; their values are kept)
+        ss[f"focus_fields_{xid}"] = new_focus
+        st.rerun()
+    n_red = len(crit) + len(coa_crit) + len(hsf_crit)
+    n_orange = len(shown_warn)
+    if n_red or n_orange:
+        att_head.markdown(f"### Needs your attention\n:red[**{n_red} to fix**] (red - they block generation) and "
+                          f":orange[**{n_orange} to check**] (orange - values I am not sure of). Each has an input to correct it.")
+    else:
+        att_head.markdown("### Needs your attention\n:green[**Nothing to fix.**] All values below can still be edited.")
+
+    def message(f, h, note):
+        red = f["severity"] == "CRITICAL"
+        head = f":red[**{md_safe(f['where'])}: {md_safe(f['issue'])}**]" if red else \
+            f":orange[**{md_safe(f['where'])}: {md_safe(f['issue'])}**]"
+        return f"{head}{note}  \n**What to do:** {md_safe(h['action'])}"
+
+    by_field = {}
+    for f, h, note in issues:
+        if h.get("field"):
+            by_field.setdefault(h["field"], []).append((f, h, note))
+    for key, slot in slots.items():
+        items = by_field.get(key)
+        slot.markdown("  \n".join(message(*it) for it in items) if items else
+                      f":green[**{md_safe(FIELD_LABELS.get(key, key))}: fixed**]")
+
+    rendered = set()
+    for f, h, note in issues:
+        if h.get("field"):
+            continue
+        box = att_cells if (h.get("table") or h.get("coa_test")) else att_other
+        with box.container(border=True):
+            st.markdown(message(f, h, note))
+            if h.get("table"):
+                cell_inputs(h, tables, xid, rendered)
+            elif h.get("coa_test"):
+                coa_input(h, tests, store, xid, rendered)
+            else:
+                st.caption(f"Where: {md_safe(h['location'])}")
+
+    st.subheader("4. Validation")
+    if crit:
+        st.error(f"{len(crit)} critical issue(s) - nothing can be generated until they are fixed. They are listed in red "
+                 "under 'Needs your attention' at the top of step 3, each with a box to correct it.")
+    else:
+        st.success("No critical issues.")
+    if shown_warn:
+        st.warning(f"{len(shown_warn)} value(s) to check - in orange under 'Needs your attention'. They do not block.")
     if any(f["issue"] == NO_RESULTS_WARNING for f in coa_flags):  # shown in the summary, not only inside 'COA checks'
         st.warning(f"COA: {NO_RESULTS_WARNING} This does not block the COA.")
+    n_coa_warn = sum(1 for f in coa_flags if f["severity"] == "WARNING")
     with st.expander(f"COA checks ({len(coa_crit)} critical, {n_coa_warn} warning(s)) - apply to the COA only",
                      expanded=bool(coa_crit)):
         if coa_crit:
@@ -332,9 +444,6 @@ def main():
             st.dataframe(with_fix_columns(coa_flags), width="stretch", hide_index=True)
         else:
             st.caption("No COA-specific issues.")
-
-    hsf_flags = hormone_free_checks(product, actives, subs, excs, ex["pages"])
-    hsf_crit = [f for f in hsf_flags if f["severity"] == "CRITICAL"]
     with st.expander(f"Hormones-Steroids Free checks ({len(hsf_crit)} critical, {len(hsf_flags) - len(hsf_crit)} warning(s)) "
                      "- apply to that certificate only", expanded=bool(hsf_crit)):
         if hsf_crit:
@@ -345,17 +454,13 @@ def main():
             st.caption("No ingredient in the TDS contradicts the declaration (hormones, steroids, psychotropic drugs, "
                        "alcohol, pork derivatives).")
 
-    # ---- original vs corrected
+    # ---- technical details (not needed for normal work)
     changes = [f"Product [{k}]: '{ex['product'].get(k, '')}' -> '{product[k]}'" for k in PRODUCT_KEYS if not same(ex["product"].get(k, ""), product[k])]
     changes += diff_frames("Active", ex["frames"]["actives"], actives)
     changes += diff_frames("Sub-component", ex["frames"]["subs"], subs)
     changes += diff_frames("Excipient", ex["frames"]["excipients"], excs)
     changes += diff_frames("Micro", ex["frames"]["micro"], micro)
     changes += diff_frames("QC", qc_orig, qc)
-    with st.expander(f"Manual corrections vs. original extraction ({len(changes)})"):
-        st.write("\n".join(f"- {c}" for c in changes) if changes else "No manual changes.")
-    with st.expander("Raw LLM answer"):
-        st.code(ex["raw"], language="json")
     report = {"original": {"product": ex["product"], **{k: v.to_dict("records") for k, v in ex["frames"].items()}},
               "corrected": {"product": product, "actives": actives.to_dict("records"), "subs": subs.to_dict("records"),
                             "excipients": excs.to_dict("records"), "micro": micro.to_dict("records"), "qc": qc.to_dict("records")},
@@ -364,8 +469,27 @@ def main():
               "coa_results_manual": [{"section": t["section"], "test": t["test"], **coa_results[t["key"]]} for t in tests
                                      if clean(coa_results[t["key"]].get("result")) or clean(coa_results[t["key"]].get("reference"))],
               "coa_validation": coa_flags}
-    st.download_button("Download extraction report (JSON)", json.dumps(report, ensure_ascii=False, indent=2, default=str),
-                       file_name="extraction_report.json", mime="application/json")
+    with st.expander("Technical details (evidence, all checks, corrections, model answer)"):
+        st.caption(f"Pages sent to the model: {ex['sent']} (of {len(ex['pages'])})")
+        missing = sum(1 for e in evidence.values() if e["status"] == "not found")
+        st.markdown(f"**Evidence for product fields** ({len(evidence)} filled, {missing} not located in the TDS)")
+        st.dataframe(pd.DataFrame([{"field": FIELD_LABELS.get(k, k), **e} for k, e in evidence.items()]),
+                     width="stretch", hide_index=True)
+        if any(clean(x) for x in actives["nrv_percent"]):
+            st.markdown("**%NRV: value in the TDS vs. value written in the COC (per 1 unit)**")
+            prev = actives[["name", "nrv_percent"]].rename(columns={"nrv_percent": "NRV in TDS"}).copy()
+            prev["NRV per 1 unit (COC)"] = [nrv_per_unit(v, product["nrv_basis"], product["daily_dose"]) for v in actives["nrv_percent"]]
+            st.dataframe(prev[prev["NRV in TDS"].map(lambda v: clean(v) != "")], width="stretch", hide_index=True)
+        st.markdown("**All checks**")
+        st.dataframe(with_fix_columns(flags) if flags else pd.DataFrame(), width="stretch", hide_index=True)
+        for f in info:
+            st.caption(f"{f['where']}: {f['issue']}")
+        st.markdown(f"**Manual corrections vs. original extraction ({len(changes)})**")
+        st.write("\n".join(f"- {c}" for c in changes) if changes else "No manual changes.")
+        st.markdown("**Model answer (JSON)**")
+        st.code(ex["raw"], language="json")
+        st.download_button("Download extraction report (JSON)", json.dumps(report, ensure_ascii=False, indent=2, default=str),
+                           file_name="extraction_report.json", mime="application/json")
 
     # ---- generate
     st.subheader("5. Generate documents")
