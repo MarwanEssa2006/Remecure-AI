@@ -1,0 +1,11 @@
+# Remecure document generator - light, quiet business theme (UI only).
+[theme]
+base = "light"
+primaryColor = "#33449A"            # Remecure indigo: the one accent (buttons, focus, active step)
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F5F9" # cool mist for inputs, sidebar and panels
+textColor = "#1A2238"               # navy ink
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"             # no developer menu for normal users

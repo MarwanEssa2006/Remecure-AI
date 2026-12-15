@@ -25,6 +25,8 @@ import time
 import pandas as pd
 import streamlit as st
 
+import ui
+
 from coa import build_coa, coa_statements, coa_tests
 from coc import build_coc
 from declarations import (build_hormone_free, build_registration, hormone_free_checks, parse_countries,
@@ -47,9 +49,24 @@ TEMPLATES = {
             ["Hormones-Steroids_Free_Certificate_Template.docx", "Hormones-Steroids_Free_Certificate_Template (1).docx"]),
 }
 KINDS = ("coc", "fps", "coa", "reg", "hsf")
+LOGO_FILE = os.path.join(APP_DIR, "assets", "remecure_logo.jpg")
 LABELS = {"coc": "COC", "fps": "FPS", "coa": "COA", "reg": "Registration Declaration", "hsf": "Hormones-Steroids Free Certificate"}
 FILE_PREFIX = {"coc": "COC", "fps": "FPS", "coa": "COA", "reg": "Registration_Declaration", "hsf": "Hormones_Steroids_Free"}
-TOOLS = ("COC / FPS / COA Generator", "Shipping Document Editor")
+TOOLS = ("TDS documents", "Shipping Document Editor")
+DESCRIPTIONS = {"coc": "Certificate of Composition - ingredients per unit",
+                "fps": "Finished Product Specification",
+                "coa": "Certificate of Analysis - specifications and lab results",
+                "reg": "Countries where the product is registered",
+                "hsf": "Free from hormones, steroids, alcohol and pork derivatives"}
+GROUP_TITLES = {"Core (COC + FPS)": "Basics", "NRV (COC)": "Nutrient reference values (%NRV)", "FPS - general": "General",
+                "FPS - primary packaging": "Primary packaging", "FPS - secondary packaging": "Secondary packaging",
+                "FPS - organoleptic": "Appearance, odour and taste",
+                "FPS - heavy metals (only if printed in TDS)": "Heavy metals (only if the TDS prints limits)",
+                "COA": "COA packaging line"}
+TABS = {"Product": ["Core (COC + FPS)", "NRV (COC)", "FPS - general"],
+        "Packaging": ["FPS - primary packaging", "FPS - secondary packaging", "COA"],
+        "Sensory and limits": ["FPS - organoleptic", "FPS - heavy metals (only if printed in TDS)"]}
+TECH_COLS = {"row_id": None, "page": None, "source_text": None, "needs_review": None, "review_reason": None}
 
 
 def load_templates(sidebar):
@@ -66,7 +83,7 @@ def load_templates(sidebar):
                         ss[f"tpl_{key}"] = f.read()
                     break
         if f"tpl_{key}" in ss:
-            sidebar.success(f"{LABELS[key]} template loaded")
+            sidebar.caption(f"{LABELS[key]} template loaded")
         else:
             sidebar.error(f"{LABELS[key]} template not found. Upload it here or save it next to app.py as '{paths[0]}'.")
 
@@ -107,32 +124,43 @@ def run_extraction(pdf, send_all, use_cache, strip_formula):
     reset_extraction(ss)
     # ids never repeat in a session: widget keys and the COA results store of an older extraction are never reused
     ss["ex_counter"] = ss.get("ex_counter", 0) + 1
-    with st.status("Extracting...", expanded=True) as status:
-        st.write("Reading the PDF...")
+    log = []  # technical trace (model, pages, retries): shown only under 'Technical details'
+
+    def notify(msg):
+        log.append(redact(msg))
+        busy.write("The reading service is busy - trying again. This can take a minute.")
+
+    with st.status("Reading the TDS...", expanded=True) as status:
+        st.write("Opening the PDF")
         try:
             pages = read_pdf(pdf.getvalue())
         except ValueError as e:
             status.update(label=str(e), state="error")
             return
         if not any(p["text"].strip() for p in pages):
-            status.update(label="No text found in this PDF (scanned?). OCR is not supported.", state="error")
+            status.update(label="This PDF contains no text (it is probably a scan). Upload the supplier's original PDF.",
+                          state="error")
             return
         chosen = select_pages(pages, send_all)
         prompt = pages_to_prompt(chosen, pages)
-        st.write(f"Sending pages {[p['page'] for p in chosen]} of {len(pages)} ({len(prompt):,} characters) to {MODEL}")
-        box = st.empty()
+        log.append(f"Pages sent: {[p['page'] for p in chosen]} of {len(pages)} ({len(prompt):,} characters) - model {MODEL}")
+        st.write("Extracting the product data - usually under a minute")
+        busy = st.empty()
         try:
-            data, raw, from_cache, used = cached_extract(prompt, use_cache, lambda n: box.write(f"Receiving answer... {n:,} characters"),
-                                                         notify=lambda msg: st.write(msg))
+            data, raw, from_cache, used = cached_extract(prompt, use_cache, None, notify=notify)
             product, frames, conflicts = to_frames(data, pages, strip_formula)
         except Exception as e:  # show the real error (without any key), never fake success
-            status.update(label=f"Extraction failed: {redact(e)}", state="error")
+            log.append(f"Failed: {redact(e)}")
+            status.update(label=f"The TDS could not be read: {redact(e)}", state="error")
             return
+        log.append(f"Answered by {used}" + (" (saved answer reused)" if from_cache else ""))
         ss["ex"] = {"id": ss["ex_counter"], "pages": pages, "sent": [p["page"] for p in chosen], "raw": raw,
                     "product": product, "frames": frames, "conflicts": conflicts, "file": pdf.name,
-                    "file_sha": hashlib.sha1(pdf.getvalue()).hexdigest(), "footnote": find_reg_footnote(pages)}
-        status.update(label=f"Done in {time.time() - t0:.1f}s" + (" (from cache)" if from_cache else f" - answered by {used}"),
-                      state="complete")
+                    "file_sha": hashlib.sha1(pdf.getvalue()).hexdigest(), "footnote": find_reg_footnote(pages),
+                    "log": log, "model_used": used}
+        done = f"TDS read in {time.time() - t0:.0f} s"
+        ss["ex"]["done_msg"] = done  # the review reruns once; the message stays visible under the review title
+        status.update(label=done, state="complete")
 
 
 def show_critical(flags, headline):
@@ -153,7 +181,7 @@ def with_fix_columns(flags):
     return pd.DataFrame(rows)
 
 
-NUMERIC_CELLS = {"amount", "nrv_percent", "min_amount", "max_amount"}
+NUMERIC_CELLS = {"amount", "nrv_percent", "iu", "min_amount", "max_amount"}
 
 
 def _write_cell(table, row_id, column, widget_key):
@@ -224,48 +252,53 @@ def md_safe(text):
 
 
 def main():
-    st.set_page_config(page_title="Remecure AI - COC + FPS + COA Generator", layout="wide")
-    if st.sidebar.radio("Tool", TOOLS, key="tool") == TOOLS[1]:
+    st.set_page_config(page_title="Remecure documents", page_icon=":material/description:", layout="wide")
+    ui.inject_css()
+    if os.path.exists(LOGO_FILE):
+        st.logo(LOGO_FILE, size="large")
+    if st.sidebar.radio("Workspace", TOOLS, key="tool") == TOOLS[1]:
         from shipping_ui import render_shipping_editor  # imported only here: the COC/FPS/COA flow never loads it
         render_shipping_editor()
         return
-    st.title("Remecure AI - COC + FPS + COA Generator")
-    st.caption("One TDS -> one extraction -> review -> Certificate of Composition, Finished Product Specification and "
-               "Certificate of Analysis.")
     ss = st.session_state
 
     with st.sidebar:
-        st.header("Setup")
-        load_templates(st.sidebar)
         key = get_api_key()
-        if key:
-            st.success("GEMINI_API_KEY found")  # never show any part of the key on a public page
-        else:
-            st.error("GEMINI_API_KEY not found (.env or Colab Secrets).")
-        st.caption(f"Model: {MODEL}")
-        st.caption(f"If it is busy: {MAX_TRIES} attempts per model, then fallback: {', '.join(FALLBACK_MODELS) or 'none'}")
-        st.header("Options")
-        send_all = st.checkbox("Send ALL pages to the model (slower)", value=False)
-        use_cache = st.checkbox("Reuse previous answer for the same TDS", value=True)
-        strip_formula = st.checkbox("Remove trailing 'FORMULA' from the product name", value=True)
-
-    pdf = st.file_uploader("1. Upload the TDS (PDF)", type="pdf")
-    if pdf and st.button("2. Extract data", type="primary"):
-        if not get_api_key():
-            st.error("Cannot extract: no API key configured.")
-        else:
-            run_extraction(pdf, send_all, use_cache, strip_formula)
+        if not key:  # the only setup problem a user must act on
+            st.error("Reading TDS files is unavailable: the service key (GEMINI_API_KEY) is not configured. "
+                     "Ask the administrator.")
+        with st.expander("Settings"):
+            st.caption("Document templates (the official ones are loaded automatically)")
+            load_templates(st)
+            st.caption("Reading options")
+            send_all = st.checkbox("Read every page of the TDS (slower)", value=False)
+            use_cache = st.checkbox("Reuse the saved result for a TDS read before", value=True)
+            strip_formula = st.checkbox("Remove a trailing 'FORMULA' from the product name", value=True)
+            st.caption(f"Reading service: {MODEL}; when busy, {MAX_TRIES} attempts, then "
+                       f"{', '.join(FALLBACK_MODELS) or 'no backup'}.")
 
     ex = ss.get("ex")
+    reviewed_now = bool(ex) and bool(ss.get(f"rev_{ex['id']}"))
+    ui.header("Document generator", "Supplier TDS to COC, FPS, COA and declarations")
+    ui.steps(3 if reviewed_now else 2 if ex else 1)
+
+    ui.section("1", "Upload the TDS", "The supplier's Technical Data Sheet as a PDF.")
+    pdf = st.file_uploader("Supplier TDS (PDF)", type="pdf", label_visibility="collapsed")
+    if pdf and st.button("Read TDS", type="primary", disabled=not key):
+        run_extraction(pdf, send_all, use_cache, strip_formula)
+        ex = ss.get("ex")
+
     if not ex:
-        st.info("Upload a TDS and click Extract to begin.")
+        st.caption("After reading, the product data appears here for you to check before any document is made.")
         return
     xid = ex["id"]
     if pdf is not None and ex.get("file_sha") and hashlib.sha1(pdf.getvalue()).hexdigest() != ex["file_sha"]:
-        st.warning(f"The uploaded file '{md_safe(pdf.name)}' has not been extracted yet. Everything below still belongs to "
-                   f"'{md_safe(ex['file'])}' - click '2. Extract data' to work on the new file.")
-    st.subheader(f"3. Review - {md_safe(ex['file'])}")
-    st.caption("Everything below is editable. Fix what is red, check what is orange, then generate.")
+        st.warning(f"'{md_safe(pdf.name)}' has not been read yet - everything below still belongs to "
+                   f"'{md_safe(ex['file'])}'. Click 'Read TDS' to work on the new file.")
+
+    ui.section("2", "Review the data", f"From {ex['file']}. Every value can be edited; the documents use what you see here.")
+    if ex.get("done_msg"):
+        st.success(ex["done_msg"])
     attention = st.container(border=True)  # filled at the end of the review, shown first
     att_head, att_fields, att_conf, att_cells, att_other = (attention.empty(), attention.container(), attention.container(),
                                                             attention.container(), attention.container())
@@ -278,43 +311,50 @@ def main():
         slots[key] = item.empty()
         product[key] = item.text_input(FIELD_LABELS.get(key, key), value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
     st.markdown("#### Product details")
-    for group, fields in PRODUCT_GROUPS.items():
-        rest = [(k, label) for k, label in fields if k not in focus]
-        if not rest:
-            continue
-        st.markdown(f"**{group}**")
-        cols = st.columns(4)
-        for i, (key, label) in enumerate(rest):
-            product[key] = cols[i % 4].text_input(label, value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
+    tab_names = list(TABS) + ["Ingredients", "Lab results (COA)"]
+    tabs = dict(zip(tab_names, st.tabs(tab_names)))
+    for tab, groups in TABS.items():
+        with tabs[tab]:
+            for group in groups:
+                rest = [(k, label) for k, label in PRODUCT_GROUPS[group] if k not in focus]
+                if not rest:
+                    continue
+                st.markdown(f"**{GROUP_TITLES.get(group, group)}**")
+                cols = st.columns(3)
+                for i, (key, label) in enumerate(rest):
+                    product[key] = cols[i % 3].text_input(label, value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
 
-    # ---- ingredient tables (all columns): only needed to add / delete rows or to check details
-    with st.expander("Ingredient tables - all values (open to add, delete or check rows)"):
+    # ---- ingredient tables: one tab, technical columns (row id, page, source text) hidden
+    with tabs["Ingredients"]:
         cfg_num = st.column_config.NumberColumn
         doc_name_col = st.column_config.TextColumn("name in documents", help="Printed in the COC/FPS. Proposed from the TDS "
                                                    "name (supplier codes and repeated functions removed); edit if needed.")
-        st.markdown("**Active ingredients** (top-level ingredient as formulated, per unit)")
+        st.caption("Amounts are per unit (one capsule, sachet, drop...). Add or delete rows with the table controls.")
+        st.markdown("**Active ingredients**")
         actives = st.data_editor(
             ex["frames"]["actives"], num_rows="dynamic", width="stretch", key=f"act_{xid}", disabled=READONLY,
-            column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"), "nrv_percent": cfg_num("nrv_percent"),
-                           "min_amount": cfg_num("min_amount"), "max_amount": cfg_num("max_amount"),
-                           "amount_basis": st.column_config.SelectboxColumn(options=BASIS_OPTIONS)})
-        st.markdown("**Standardized compounds / sub-components** (`parent` must match an active ingredient name)")
+            column_config={**TECH_COLS, "name": "name in TDS", "doc_name": doc_name_col, "amount": cfg_num("amount"),
+                           "nrv_percent": cfg_num("%NRV"), "iu": cfg_num("IU per unit"),
+                           "min_amount": cfg_num("min"), "max_amount": cfg_num("max"),
+                           "amount_basis": st.column_config.SelectboxColumn("amount basis", options=BASIS_OPTIONS)})
+        st.markdown("**Active compounds** (part of an active ingredient - 'parent' is that ingredient's name)")
         subs = st.data_editor(
             ex["frames"]["subs"], num_rows="dynamic", width="stretch", key=f"sub_{xid}",
             disabled=["row_id", "page", "source_text"],
-            column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"), "min_amount": cfg_num("min_amount"),
-                           "max_amount": cfg_num("max_amount")})
+            column_config={**TECH_COLS, "doc_name": doc_name_col, "amount": cfg_num("amount"), "min_amount": cfg_num("min"),
+                           "max_amount": cfg_num("max")})
         st.markdown("**Excipients**")
         excs = st.data_editor(
             ex["frames"]["excipients"], num_rows="dynamic", width="stretch", key=f"exc_{xid}", disabled=READONLY,
-            column_config={"doc_name": doc_name_col, "amount": cfg_num("amount"),
-                           "amount_basis": st.column_config.SelectboxColumn(options=BASIS_OPTIONS)})
-        st.markdown("**Microbiological specification (FPS)**")
+            column_config={**TECH_COLS, "name": "name in TDS", "doc_name": doc_name_col, "amount": cfg_num("amount"),
+                           "amount_basis": st.column_config.SelectboxColumn("amount basis", options=BASIS_OPTIONS)})
+        st.markdown("**Microbiology limits** (FPS)")
         micro = st.data_editor(ex["frames"]["micro"], num_rows="dynamic", width="stretch", key=f"mic_{xid}",
-                               disabled=["row_id", "page", "source_text"])
-        st.markdown("**Quality-control parameters (COA)** - specifications printed in the TDS, never results")
+                               disabled=["row_id", "page", "source_text"], column_config=TECH_COLS)
+        st.markdown("**Quality-control specifications** (COA) - limits printed in the TDS, never results")
         qc_orig = ex["frames"].get("qc", pd.DataFrame(columns=QC_COLS))  # extractions made before the COA existed have none
-        qc = st.data_editor(qc_orig, num_rows="dynamic", width="stretch", key=f"qc_{xid}", disabled=["row_id", "page", "source_text"])
+        qc = st.data_editor(qc_orig, num_rows="dynamic", width="stretch", key=f"qc_{xid}", disabled=["row_id", "page", "source_text"],
+                            column_config=TECH_COLS)
     tables = {"actives": actives, "subs": subs, "excipients": excs, "micro": micro, "qc": qc}
 
     evidence = product_evidence(product, ex["pages"])  # located by Python in the PDF, recomputed on the reviewed values
@@ -326,7 +366,7 @@ def main():
     for c in conflicts:
         k = f"{xid}_{c['id']}"
         with att_conf.container(border=True):
-            origin = "reported by the model" if c["origin"] == "model" else "found by a consistency rule"
+            origin = "read in the TDS" if c["origin"] == "model" else "values do not add up"
             title = st.empty()
             note = st.text_input("Resolution (what you checked in the TDS and decided)", key=f"cfn_{k}")
             done = st.checkbox("Resolved", key=f"cfo_{k}")
@@ -345,9 +385,9 @@ def main():
     tests = coa_tests(product, actives, subs, micro, qc)
     store = ss.setdefault(f"coa_res_{xid}", {})
     n_entered = sum(1 for t in tests if clean((store.get(t["key"]) or {}).get("result")))
-    with st.expander(f"COA analytical results - manual entry from the batch lab report ({n_entered} of {len(tests)} entered)"):
-        st.caption("A TDS holds specifications only. Enter only results measured on the batch, each with its lab report "
-                   "reference. Leave everything empty to issue the COA with a blank Result column.")
+    with tabs["Lab results (COA)"]:
+        st.caption(f"{n_entered} of {len(tests)} results entered. Type only results measured on this batch, each with its lab "
+                   "report reference. Leave them empty to issue the COA with an empty Result column.")
         base = pd.DataFrame([{"key": t["key"], "section": t["section"], "test": t["test"], "specification": t["specification"],
                               "result": (store.get(t["key"]) or {}).get("result", ""),
                               "lab_reference": (store.get(t["key"]) or {}).get("reference", "")} for t in tests],
@@ -391,16 +431,18 @@ def main():
     n_red = len(crit) + len(coa_crit) + len(hsf_crit)
     n_orange = len(shown_warn)
     if n_red or n_orange:
-        att_head.markdown(f"### Needs your attention\n:red[**{n_red} to fix**] (red - they block generation) and "
-                          f":orange[**{n_orange} to check**] (orange - values I am not sure of). Each has an input to correct it.")
+        parts = ([f":red[**{n_red} to fix**] - these stop the documents"] if n_red else []) + \
+                ([f":orange[**{n_orange} to check**] - values that could not be confirmed in the TDS"] if n_orange else [])
+        att_head.markdown("### Needs your attention\n" + "  \n".join(parts))
     else:
-        att_head.markdown("### Needs your attention\n:green[**Nothing to fix.**] All values below can still be edited.")
+        att_head.markdown("### Needs your attention\n:green[**Nothing to fix.**] The data below can still be edited.")
 
     def message(f, h, note):
-        red = f["severity"] == "CRITICAL"
-        head = f":red[**{md_safe(f['where'])}: {md_safe(f['issue'])}**]" if red else \
-            f":orange[**{md_safe(f['where'])}: {md_safe(f['issue'])}**]"
-        return f"{head}{note}  \n**What to do:** {md_safe(h['action'])}"
+        colour = "red" if f["severity"] == "CRITICAL" else "orange"
+        where = f["where"]
+        subject = "" if where in ("Product", "Product evidence", "Heavy metals", "NRV", "Source document") else \
+            f"{md_safe(where.split(': ', 1)[-1])} - "
+        return f":{colour}[**{subject}{md_safe(f['issue'])}**]{note}  \n**What to do:** {md_safe(h['action'])}"
 
     by_field = {}
     for f, h, note in issues:
@@ -425,36 +467,7 @@ def main():
             else:
                 st.caption(f"Where: {md_safe(h['location'])}")
 
-    st.subheader("4. Validation")
-    if crit:
-        st.error(f"{len(crit)} critical issue(s) - nothing can be generated until they are fixed. They are listed in red "
-                 "under 'Needs your attention' at the top of step 3, each with a box to correct it.")
-    else:
-        st.success("No critical issues.")
-    if shown_warn:
-        st.warning(f"{len(shown_warn)} value(s) to check - in orange under 'Needs your attention'. They do not block.")
-    if any(f["issue"] == NO_RESULTS_WARNING for f in coa_flags):  # shown in the summary, not only inside 'COA checks'
-        st.warning(f"COA: {NO_RESULTS_WARNING} This does not block the COA.")
-    n_coa_warn = sum(1 for f in coa_flags if f["severity"] == "WARNING")
-    with st.expander(f"COA checks ({len(coa_crit)} critical, {n_coa_warn} warning(s)) - apply to the COA only",
-                     expanded=bool(coa_crit)):
-        if coa_crit:
-            show_critical(coa_crit, "COA critical issue(s) - only the COA is blocked.")
-        if coa_flags:
-            st.dataframe(with_fix_columns(coa_flags), width="stretch", hide_index=True)
-        else:
-            st.caption("No COA-specific issues.")
-    with st.expander(f"Hormones-Steroids Free checks ({len(hsf_crit)} critical, {len(hsf_flags) - len(hsf_crit)} warning(s)) "
-                     "- apply to that certificate only", expanded=bool(hsf_crit)):
-        if hsf_crit:
-            show_critical(hsf_crit, "critical issue(s) - only the Hormones-Steroids Free Certificate is blocked.")
-        if hsf_flags:
-            st.dataframe(with_fix_columns(hsf_flags), width="stretch", hide_index=True)
-        else:
-            st.caption("No ingredient in the TDS contradicts the declaration (hormones, steroids, psychotropic drugs, "
-                       "alcohol, pork derivatives).")
-
-    # ---- technical details (not needed for normal work)
+    # ---- technical details (not needed for normal work; kept for support and audits)
     changes = [f"Product [{k}]: '{ex['product'].get(k, '')}' -> '{product[k]}'" for k in PRODUCT_KEYS if not same(ex["product"].get(k, ""), product[k])]
     changes += diff_frames("Active", ex["frames"]["actives"], actives)
     changes += diff_frames("Sub-component", ex["frames"]["subs"], subs)
@@ -469,8 +482,135 @@ def main():
               "coa_results_manual": [{"section": t["section"], "test": t["test"], **coa_results[t["key"]]} for t in tests
                                      if clean(coa_results[t["key"]].get("result")) or clean(coa_results[t["key"]].get("reference"))],
               "coa_validation": coa_flags}
-    with st.expander("Technical details (evidence, all checks, corrections, model answer)"):
-        st.caption(f"Pages sent to the model: {ex['sent']} (of {len(ex['pages'])})")
+
+    # ---- generate
+    ui.section("3", "Generate documents", "Each document uses the reviewed data above. Generate, then download Word or PDF.")
+    if crit:
+        st.error(f"{len(crit)} critical issue(s) - nothing can be generated until they are fixed. "
+                 "Fix the red items under 'Needs your attention'.")
+    reviewed = st.checkbox("I have checked the values against the TDS", key=f"rev_{xid}")
+    # Fingerprint of everything that goes into the documents: a document generated from other data is never offered.
+    if "tpl_reg" in ss and ss.get("reg_tpl_hash") != hashlib.sha1(ss["tpl_reg"]).hexdigest():
+        ss["reg_tpl_hash"] = hashlib.sha1(ss["tpl_reg"]).hexdigest()
+        try:  # the countries already written in the template pre-fill the field
+            ss["reg_default"] = ", ".join(registration_countries(ss["tpl_reg"]))
+        except Exception:  # a wrong template is reported when generating
+            ss["reg_default"] = ""
+    rows = {}
+    for kind in KINDS:  # one ruled row per document: name | status | actions
+        ui.rule()
+        rows[kind] = st.columns([2.3, 2.2, 2.5], vertical_alignment="top")
+        ui.doc_title(rows[kind][0], LABELS[kind] if kind in ("reg", "hsf") else f"{LABELS[kind]}", DESCRIPTIONS[kind])
+    ui.rule()
+    countries = parse_countries(rows["reg"][1].text_input(
+        "Registration countries", value=ss.get("reg_default", ""), key=f"reg_countries_{xid}",
+        help="Not in the TDS - confirm them. Comma-separated, e.g. Denmark, Spain, Portugal, Oman"))
+    data_sig = hashlib.sha1(json.dumps({"data": report["corrected"], "resolutions": resolutions, "coa": coa_results,
+                                        "countries": countries}, sort_keys=True, default=str).encode()).hexdigest()
+    safe = re.sub(r"[^A-Za-z0-9]+", "_", clean(product["display_name"]) or "product")
+    stamp = f"{datetime.date.today():%Y%m%d}"
+    docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    for kind in KINDS:
+        _, mid, col = rows[kind]
+        label = LABELS[kind]
+        tpl_ok = f"tpl_{kind}" in ss
+        blocked = bool(crit) or (kind == "coa" and bool(coa_crit)) or (kind == "hsf" and bool(hsf_crit)) or \
+            (kind == "reg" and not countries)
+        status = mid.empty()  # filled after a click is handled, so it always shows the current state
+        if kind == "coa" and any(f["issue"] == NO_RESULTS_WARNING for f in coa_flags):
+            ui.doc_status(mid, "stale", "No lab results entered - the Result column will be empty")
+        if col.button(f"Generate {label}", disabled=blocked or not reviewed or not tpl_ok, key=f"gen_{kind}",
+                      type="primary" if f"{kind}_docx" not in ss else "secondary"):
+            try:
+                with st.spinner(f"Generating the {label}..."):
+                    if kind == "coc":
+                        data, notes = build_coc(ss["tpl_coc"], product, actives, subs, excs, ex["footnote"])
+                    elif kind == "fps":
+                        data, notes = build_fps(ss["tpl_fps"], product, actives, subs, micro)
+                    elif kind == "coa":
+                        data, notes = build_coa(ss["tpl_coa"], product, actives, subs, micro, qc, coa_results, ex["pages"])
+                    elif kind == "reg":
+                        data, notes = build_registration(ss["tpl_reg"], product, countries)
+                    else:
+                        data, notes = build_hormone_free(ss["tpl_hsf"], product)
+                        notes = notes + [f"{f['where']}: {f['issue']}" for f in hsf_flags]  # warnings to confirm
+                kind_sig = hashlib.sha1((data_sig + hashlib.sha1(ss[f"tpl_{kind}"]).hexdigest()).encode()).hexdigest()
+                ss[f"{kind}_docx"], ss[f"{kind}_notes"], ss[f"{kind}_sig"] = data, notes, kind_sig
+                for suffix in ("pdf", "pdf_err", "preview"):
+                    ss.pop(f"{kind}_{suffix}", None)
+                try:
+                    with st.spinner("Making the PDF..."):
+                        ss[f"{kind}_pdf"] = docx_to_pdf(data)
+                except Exception as pdf_err:  # the DOCX is still delivered
+                    ss[f"{kind}_pdf_err"] = redact(pdf_err)
+                if f"{kind}_pdf" in ss:
+                    try:
+                        ss[f"{kind}_preview"] = pdf_preview(ss[f"{kind}_pdf"])
+                    except Exception:  # the preview is a convenience; the files are still delivered
+                        ss.pop(f"{kind}_preview", None)
+            except Exception as e:
+                col.error(f"Could not generate the {label}: {redact(e)}")
+        # a document is offered only for exactly this data AND this template
+        kind_sig = hashlib.sha1((data_sig + hashlib.sha1(ss.get(f"tpl_{kind}", b"")).hexdigest()).encode()).hexdigest()
+        current = f"{kind}_docx" in ss and ss.get(f"{kind}_sig") == kind_sig and not blocked
+        # one plain status per document: why it cannot be made yet, or that it is ready / done
+        if not tpl_ok:
+            ui.doc_status(status, "blocked", "Template missing - upload it under Settings")
+        elif crit:
+            ui.doc_status(status, "blocked", "Waiting for the red items to be fixed")
+        elif kind == "coa" and coa_crit:
+            ui.doc_status(status, "blocked", f"{len(coa_crit)} COA item(s) to fix - see 'Needs your attention'")
+        elif kind == "hsf" and hsf_crit:
+            ui.doc_status(status, "blocked", "An ingredient contradicts this certificate - see 'Needs your attention'")
+        elif kind == "reg" and not countries:
+            ui.doc_status(status, "blocked", "Enter at least one registration country")
+        elif current:
+            pages_txt = f" - {pdf_pages(ss[f'{kind}_pdf'])} page(s)" if f"{kind}_pdf" in ss else ""
+            ui.doc_status(status, "ready", f"Generated{pages_txt}")
+        elif f"{kind}_docx" in ss:
+            pass  # out of date: the warning below explains it
+        elif not reviewed:
+            ui.doc_status(status, "wait", "Waiting for your check")
+        else:
+            ui.doc_status(status, "wait", "Not generated yet")
+        if f"{kind}_docx" in ss and (ss.get(f"{kind}_sig") != kind_sig or blocked):
+            mid.warning(f"The data changed after this {label} was generated (or its template was replaced), or it now has "
+                        "critical issues. Generate it again.")
+        elif f"{kind}_docx" in ss:
+            col.download_button(f"Download {label} (.docx)", ss[f"{kind}_docx"], mime=docx_mime,
+                                file_name=f"{FILE_PREFIX[kind]}_{safe}_{stamp}.docx", key=f"dl_{kind}")
+            if f"{kind}_pdf" in ss:
+                col.download_button(f"Download {label} (.pdf)", ss[f"{kind}_pdf"], mime="application/pdf",
+                                    file_name=f"{FILE_PREFIX[kind]}_{safe}_{stamp}.pdf", key=f"dlpdf_{kind}")
+            elif f"{kind}_pdf_err" in ss:
+                mid.caption("PDF not available here (LibreOffice is not installed) - the Word file is ready."
+                            if "LibreOffice is not installed" in ss[f"{kind}_pdf_err"] else
+                            f"PDF not available: {ss[f'{kind}_pdf_err']}")
+            for n in ss.get(f"{kind}_notes", []):
+                (mid.warning if n.startswith("Output check") else mid.caption)(n)
+            if ss.get(f"{kind}_preview"):
+                with col.expander(f"Preview {label}"):
+                    for img in ss[f"{kind}_preview"]:
+                        st.image(img, width="stretch")
+
+    with st.expander("Technical details (for support)"):
+        st.caption(f"File: {ex['file']} - pages sent to the reading service: {ex['sent']} of {len(ex['pages'])}"
+                   + (f" - answered by {ex['model_used']}" if ex.get("model_used") else ""))
+        for line in ex.get("log", []):
+            st.caption(line)
+        n_coa_warn = sum(1 for f in coa_flags if f["severity"] == "WARNING")
+        st.markdown(f"**COA checks** ({len(coa_crit)} critical, {n_coa_warn} warning(s)) - apply to the COA only")
+        if coa_crit:
+            show_critical(coa_crit, "COA critical issue(s) - only the COA is blocked.")
+        st.dataframe(with_fix_columns(coa_flags) if coa_flags else pd.DataFrame(), width="stretch", hide_index=True)
+        st.markdown(f"**Hormones-Steroids Free checks** ({len(hsf_crit)} critical, {len(hsf_flags) - len(hsf_crit)} warning(s))")
+        if hsf_crit:
+            show_critical(hsf_crit, "critical issue(s) - only the Hormones-Steroids Free Certificate is blocked.")
+        if hsf_flags:
+            st.dataframe(with_fix_columns(hsf_flags), width="stretch", hide_index=True)
+        else:
+            st.caption("No ingredient in the TDS contradicts the declaration (hormones, steroids, psychotropic drugs, "
+                       "alcohol, pork derivatives).")
         missing = sum(1 for e in evidence.values() if e["status"] == "not found")
         st.markdown(f"**Evidence for product fields** ({len(evidence)} filled, {missing} not located in the TDS)")
         st.dataframe(pd.DataFrame([{"field": FIELD_LABELS.get(k, k), **e} for k, e in evidence.items()]),
@@ -490,90 +630,6 @@ def main():
         st.code(ex["raw"], language="json")
         st.download_button("Download extraction report (JSON)", json.dumps(report, ensure_ascii=False, indent=2, default=str),
                            file_name="extraction_report.json", mime="application/json")
-
-    # ---- generate
-    st.subheader("5. Generate documents")
-    reviewed = st.checkbox("I reviewed all warnings and the data matches the TDS", key=f"rev_{xid}")
-    # Fingerprint of everything that goes into the documents: a document generated from other data is never offered.
-    if "tpl_reg" in ss and ss.get("reg_tpl_hash") != hashlib.sha1(ss["tpl_reg"]).hexdigest():
-        ss["reg_tpl_hash"] = hashlib.sha1(ss["tpl_reg"]).hexdigest()
-        try:  # the countries already written in the template pre-fill the field
-            ss["reg_default"] = ", ".join(registration_countries(ss["tpl_reg"]))
-        except Exception:  # a wrong template is reported when generating
-            ss["reg_default"] = ""
-    countries = parse_countries(st.text_input(
-        "Registration countries (Registration Declaration - not in the TDS, confirm them)",
-        value=ss.get("reg_default", ""), key=f"reg_countries_{xid}", help="Comma-separated, e.g. Denmark, Spain, Portugal, Oman"))
-    data_sig = hashlib.sha1(json.dumps({"data": report["corrected"], "resolutions": resolutions, "coa": coa_results,
-                                        "countries": countries}, sort_keys=True, default=str).encode()).hexdigest()
-    safe = re.sub(r"[^A-Za-z0-9]+", "_", clean(product["display_name"]) or "product")
-    stamp = f"{datetime.date.today():%Y%m%d}"
-    docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    for col, kind in [(c, k) for row in (KINDS[:3], KINDS[3:]) for c, k in zip(st.columns(3), row)]:
-        label = LABELS[kind]
-        tpl_ok = f"tpl_{kind}" in ss
-        if not tpl_ok:
-            col.error(f"{label} template missing - cannot generate.")
-        blocked = bool(crit) or (kind == "coa" and bool(coa_crit)) or (kind == "hsf" and bool(hsf_crit)) or \
-            (kind == "reg" and not countries)
-        if kind == "coa" and coa_crit:
-            col.error(f"{len(coa_crit)} COA critical issue(s) - see 'COA checks'.")
-        if kind == "hsf" and hsf_crit:
-            col.error(f"{len(hsf_crit)} critical issue(s) - see 'Hormones-Steroids Free checks'.")
-        if kind == "reg" and not countries:
-            col.error("Enter at least one registration country.")
-        if col.button(f"Generate {label}", disabled=blocked or not reviewed or not tpl_ok, key=f"gen_{kind}"):
-            try:
-                if kind == "coc":
-                    data, notes = build_coc(ss["tpl_coc"], product, actives, subs, excs, ex["footnote"])
-                elif kind == "fps":
-                    data, notes = build_fps(ss["tpl_fps"], product, actives, subs, micro)
-                elif kind == "coa":
-                    data, notes = build_coa(ss["tpl_coa"], product, actives, subs, micro, qc, coa_results, ex["pages"])
-                elif kind == "reg":
-                    data, notes = build_registration(ss["tpl_reg"], product, countries)
-                else:
-                    data, notes = build_hormone_free(ss["tpl_hsf"], product)
-                    notes = notes + [f"{f['where']}: {f['issue']}" for f in hsf_flags]  # warnings to confirm
-                kind_sig = hashlib.sha1((data_sig + hashlib.sha1(ss[f"tpl_{kind}"]).hexdigest()).encode()).hexdigest()
-                ss[f"{kind}_docx"], ss[f"{kind}_notes"], ss[f"{kind}_sig"] = data, notes, kind_sig
-                for suffix in ("pdf", "pdf_err", "preview"):
-                    ss.pop(f"{kind}_{suffix}", None)
-                try:
-                    with st.spinner("Making the PDF..."):
-                        ss[f"{kind}_pdf"] = docx_to_pdf(data)
-                except Exception as pdf_err:  # the DOCX is still delivered
-                    ss[f"{kind}_pdf_err"] = redact(pdf_err)
-                if f"{kind}_pdf" in ss:
-                    try:
-                        ss[f"{kind}_preview"] = pdf_preview(ss[f"{kind}_pdf"])
-                    except Exception:  # the preview is a convenience; the files are still delivered
-                        ss.pop(f"{kind}_preview", None)
-            except Exception as e:
-                col.error(f"Could not generate the {label}: {redact(e)}")
-        # a document is offered only for exactly this data AND this template
-        kind_sig = hashlib.sha1((data_sig + hashlib.sha1(ss.get(f"tpl_{kind}", b"")).hexdigest()).encode()).hexdigest()
-        if f"{kind}_docx" in ss and (ss.get(f"{kind}_sig") != kind_sig or blocked):
-            col.warning(f"The data changed after this {label} was generated (or its template was replaced), or it now has "
-                        "critical issues. "
-                        "The old file is no longer offered - fix any issues and click Generate again.")
-        elif f"{kind}_docx" in ss:
-            b1, b2 = col.columns(2)
-            b1.download_button(f"Download {label} (.docx)", ss[f"{kind}_docx"], mime=docx_mime,
-                               file_name=f"{FILE_PREFIX[kind]}_{safe}_{stamp}.docx", key=f"dl_{kind}")
-            if f"{kind}_pdf" in ss:
-                b2.download_button(f"Download {label} (.pdf)", ss[f"{kind}_pdf"], mime="application/pdf",
-                                   file_name=f"{FILE_PREFIX[kind]}_{safe}_{stamp}.pdf", key=f"dlpdf_{kind}")
-                col.caption(f"PDF: {pdf_pages(ss[f'{kind}_pdf'])} page(s)")
-            elif f"{kind}_pdf_err" in ss:
-                col.info(f"PDF not available: {ss[f'{kind}_pdf_err']}")
-            for n in ss.get(f"{kind}_notes", []):
-                col.warning(n)
-            if ss.get(f"{kind}_preview"):
-                with col.expander(f"Preview {label}"):
-                    for img in ss[f"{kind}_preview"]:
-                        st.image(img, width="stretch")
-    st.caption("If you edit anything after generating, click Generate again.")
 
 
 if __name__ == "__main__":

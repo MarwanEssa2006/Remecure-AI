@@ -466,6 +466,15 @@ def keep_last_row_with_next(table):
             p.paragraph_format.keep_with_next = True
 
 
+def keep_first_rows_with_next(table, n):
+    """Keep the first n rows (column headings + section title) on the same page as the row after them, so a table never
+    starts with only its headings at the bottom of a page."""
+    for row in list(table.rows)[:n]:
+        for cell in row.cells:
+            for p in cell.paragraphs:
+                p.paragraph_format.keep_with_next = True
+
+
 def keep_table_together(table):
     """Small table that sits right above the signature: keep every row with the next one so the table and the
     signature move to the next page together instead of leaving a single orphan row behind."""

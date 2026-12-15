@@ -14,7 +14,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
-from common import (clean, fmt_amount, fmt_num, heading_text, norm, printed_name, shelf_life_text, sub_label, to_float, unit_word,
+from common import (clean, fmt_amount, iu_text, fmt_num, heading_text, norm, printed_name, shelf_life_text, sub_label, to_float, unit_word,
                     units_per_package_text, weight_sentence)
 from doc_config import SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, clear_cell_border, compact_layout, drop_row_height, fix_signature,
@@ -227,8 +227,10 @@ def _rebuild_assay(table, unit_lower, actives, subs, result):
     new_rows = [make_row(proto_first, [(p_assay, "Assay:"), (p_each, f"** Each 1 {unit_lower} contains:")], "", "")]
     for _, a in actives.iterrows():
         pname = printed_name(a)
-        line = f"{pname} {fmt_amount(a['amount'], a['unit'])}".strip()
-        new_rows.append(make_row(proto, [(p_ing, line)], result("Assay", line),
+        test = f"{pname} {fmt_amount(a['amount'], a['unit'])}".strip()  # same text as the coa_tests key
+        iu = iu_text(a)
+        line = f"{test} ({iu})" if iu else test  # IU is display only: it never changes which lab result belongs here
+        new_rows.append(make_row(proto, [(p_ing, line)], result("Assay", test),
                                  _assay_spec(a["min_amount"], a["max_amount"], a["unit"]), before=ROW_GAP_TWIPS))
         for _, s in _subs_of(subs, a).iterrows():
             line_s = f"{sub_label(s, pname)} {fmt_amount(s['amount'], s['unit'])}".strip()

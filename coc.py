@@ -11,7 +11,7 @@ import copy
 from docx.oxml.ns import qn
 from docx.shared import Pt
 
-from common import clean, fmt_amount, fmt_num, heading_text, norm, nrv_per_unit, printed_name, sub_label, to_float
+from common import clean, fmt_amount, iu_text, fmt_num, heading_text, norm, nrv_per_unit, printed_name, sub_label, to_float
 from doc_config import COC_STATEMENTS, REGULATION_FOOTNOTE, SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, clone_rows, compact_layout, drop_row_height, fix_signature, keep_table_together,
                         merge_rows_visually, no_split_rows, normalize_typography, paragraph_copy_without_drawings, relocate_watermark,
@@ -103,7 +103,7 @@ def build_coc(template_bytes, product, actives, subs, excs, reg_footnote=None):
         set_text(c0.paragraphs[0], pname)
         remove_paragraph(c0.paragraphs[1])
         set_text(c1.paragraphs[0], clean(a["function"]))  # TDS-stated function only (validated before generation)
-        set_text(c2.paragraphs[0], fmt_amount(a["amount"], a["unit"]))
+        set_text(c2.paragraphs[0], "\n".join(t for t in (fmt_amount(a["amount"], a["unit"]), iu_text(a)) if t))
         remove_paragraph(c2.paragraphs[1])
         nrv = nrv_per_unit(a["nrv_percent"], product.get("nrv_basis"), product.get("daily_dose"))  # per ONE unit
         set_text(c3.paragraphs[0], "" if nrv is None else f"{fmt_num(nrv)}%")

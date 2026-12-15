@@ -9,11 +9,11 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
-from common import (clean, fmt_amount, fmt_num, heading_text, norm, printed_name, shelf_life_text, sub_label, to_float, unit_word,
+from common import (clean, fmt_amount, iu_text, fmt_num, heading_text, norm, printed_name, shelf_life_text, sub_label, to_float, unit_word,
                     units_per_package_text, weight_sentence)
 from doc_config import SIGNATORY_NAME, SIGNATORY_TITLE, TEMPLATE_SIGNATORY_MARKER
 from docx_utils import (apply_signatory, check_output, compact_layout, fill_placeholders, fix_signature, keep_last_row_with_next,
-                        no_split_rows, normalize_typography, relocate_watermark, remove_paragraph, set_text, shrink_tall_rows)
+                        keep_first_rows_with_next, no_split_rows, normalize_typography, relocate_watermark, remove_paragraph, set_text, shrink_tall_rows)
 
 ROW_GAP_TWIPS = "100"  # 5 pt above each ingredient line of the assay (same on both columns so the spec stays level)
 
@@ -147,7 +147,8 @@ def _rebuild_assay(table, unit_lower, actives, subs):
     new_rows = [make_row([p_assay, p_each], ["Assay:", f"** Each 1 {unit_lower} contains:"], "", first=True)]
     for _, a in actives.iterrows():
         pname = printed_name(a)
-        line = f"{pname} {fmt_amount(a['amount'], a['unit'])}".strip()
+        iu = iu_text(a)
+        line = f"{pname} {fmt_amount(a['amount'], a['unit'])}{f' ({iu})' if iu else ''}".strip()
         new_rows.append(make_row([p_ing], [line], spec(a["min_amount"], a["max_amount"], a["unit"]), before=ROW_GAP_TWIPS))
         for _, s in subs[subs["parent"].map(norm) == norm(a["name"])].iterrows():
             label = sub_label(s, pname)
@@ -235,6 +236,8 @@ def build_fps(template_bytes, product, actives, subs, micro):
         t_add._tbl.remove(last._tr)
 
     no_split_rows(t_assay)
+    # headings + 'Assay: Each 1 drop contains:' never sit alone at the bottom of a page (Curagen live QA, 2026-12-15)
+    keep_first_rows_with_next(t_assay, 2)
     for t in (t_info, t_org, t_add):
         shrink_tall_rows(t)
     fix_signature(doc, TEMPLATE_SIGNATORY_MARKER)

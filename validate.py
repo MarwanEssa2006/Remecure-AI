@@ -17,6 +17,10 @@ HEAVY_METALS = ("lead", "cadmium", "mercury")
 
 SPANISH_RE = re.compile(r"\b(ra[ií]z|extracto|seco|[áa]cidos?|celulosa|di[oó]xido|estearato|c[áa]psula|vegetal|agente|"
                         r"polisac[áa]ridos|adenosina|manitol|whitan[óo]lidos)\b", re.I)
+# Spanish words seen in TDS product / packaging fields (live QA Curagen: carton material 'Estuche folding 300 gramos').
+SPANISH_FIELD_RE = re.compile(r"\b(estuche|gramos|envase|tapa|tap[oó]n|etiqueta|caja|cartón|prospecto|frasco|vidrio|blanco|"
+                              r"[áa]mbar|aportado|cliente|papel|colores|l[ií]quido|polvo|c[áa]psulas?|sobres?|conservar|"
+                              r"lugar|fresco|seco|a[ñn]os|fecha|fabricaci[oó]n|dise[ñn]o|s[oó]lido|tama[ñn]o)\b", re.I)
 OWN_DOCUMENT_RE = re.compile(r"certificate\s+of\s+(composition|analysis)|finished\s+product\s+specification")
 TDS_TITLE_RE = re.compile(r"technical\s*data\s*sheet|ficha\s+t[eé]cnica|\btds\b|product\s+data\s+sheet|specification\s+sheet")
 
@@ -258,6 +262,13 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
                 add("WARNING", "Product evidence", f"{label} '{ev['value']}' could not be located in the TDS - verify")
     if not any(clean(product.get(k)) for k in HEAVY_METALS):
         add("INFO", "Heavy metals", "No heavy-metal limits in the TDS: that FPS section stays blank")
+    # --- product texts printed in the (English) documents must not be Spanish
+    for key in FIELD_LABELS:
+        val = clean(product.get(key))
+        hits = sorted({m.group(0).lower() for m in SPANISH_FIELD_RE.finditer(val)})
+        if hits:
+            add("WARNING", "Product", f"{FIELD_LABELS.get(key, key)} '{val[:80]}' looks Spanish ({', '.join(hits)}) - the "
+                                      "documents are in English: use the English wording of the TDS, or translate it")
 
     # --- actives
     if actives.empty:
@@ -288,6 +299,12 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
                 add("CRITICAL", where, "%NRV is not a number")
             else:
                 check_amount(where, nrv, "%NRV")
+        if clean(r.get("iu")):  # International Units per unit: only as printed in the TDS (never calculated)
+            iu = to_float(r.get("iu"))
+            if iu is None or iu <= 0:
+                add("CRITICAL", where, "IU is not a positive number")
+            else:
+                check_amount(where, iu, "IU")
         if clean(r["review_reason"]):
             add("WARNING", where, "Model asked for review: " + clean(r["review_reason"]))
         check_source(where, r["source_text"], amt)
@@ -519,6 +536,12 @@ def how_to_fix(flag):
         if "tolerance belongs to another weight" in issue:
             return {**loc("tolerance"), "action": "Delete the tolerance (leave the box empty) - the weight is then printed "
                                                   "without a ± range. Or correct 'Dosage form weight' if it is wrong."}
+        if "looks Spanish" in issue:
+            label = issue.split(" '")[0]
+            if label in _LABEL_TO_KEY:
+                return {**loc(_LABEL_TO_KEY[label]), "action": "Write it in English (the English half of the TDS line "
+                                                               "if there is one), e.g. 'Estuche folding 300 gramos' -> "
+                                                               "'Folding carton 300 g'."}
         if "stray '0'" in issue:
             return {**loc("display_name"), "action": "Remove the lone '0' from the name."}
     if where == "NRV":
@@ -555,6 +578,9 @@ def how_to_fix(flag):
         if issue.startswith("Function"):
             return row(kind, name, "function", "Delete the function (leave empty) or type the function exactly as the TDS "
                                                "writes it, e.g. 'anti-caking agent'.")
+        if issue == "IU is not a positive number" or (issue.startswith("IU ") and "does not appear" in issue):
+            return row(kind, name, "iu", "Type the IU per unit exactly as printed in the TDS 'IU' column, or clear it. "
+                                         "Never calculate it from mg.")
         if issue == "%NRV is not a number":
             return row(kind, name, "nrv_percent", "Type the %NRV as a number (e.g. 150), or leave it empty.")
         if "is not a number" in issue:

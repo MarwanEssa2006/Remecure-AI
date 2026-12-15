@@ -40,7 +40,7 @@ FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemin
 MAX_TRIES = _env_number("GEMINI_MAX_TRIES", 3, int, 1, 10)  # attempts per model
 TIMEOUT_MS = int(_env_number("GEMINI_TIMEOUT_SEC", 90, float, 10, 600) * 1000)
 BACKOFF = [3, 8, 15]  # seconds to wait before attempt 2, 3, 4
-PROMPT_VERSION = "9"
+PROMPT_VERSION = "10"  # 10: "iu" (International Units per unit, only when printed in an IU column)
 # Relative paths are anchored to the app folder, so the app behaves the same whatever folder it is started from.
 CACHE_DIR = os.path.join(APP_DIR, os.getenv("COC_CACHE_DIR", ".cache"))
 
@@ -148,6 +148,7 @@ ABSOLUTE RULES
 - Write all text values in English (TDS lines are bilingual "ES // EN": use the English half).
 - "function" only when the TDS itself states it (e.g. "(sweetener)", "(anti-caking agent)", "(bulking agent)"). Otherwise null.
 - "nrv" only if printed in the TDS. Never calculate it.
+- "iu": International Units per SINGLE unit, only when the TDS prints them in an IU column of that ingredient's formula row (e.g. "IU / drop", "UI / caps"). Report it on that row's top-level ingredient (like "nrv"). Never calculate IU from mg or µg, and never take it from the ingredient name (e.g. "1.0 MIO UI/G" is a concentration, not IU per unit). Not printed -> null.
 - Numbers are JSON numbers. Convert European formats: "1.530,61" -> 1530.61 ; "7,5" -> 7.5.
 - All ingredient amounts are PER SINGLE UNIT (one capsule / sachet / tablet). If a value is per daily dose or per package, still report it with basis "per_daily_dose" / "per_package". Use "unknown" if unclear.
 - Standardized / active compounds (e.g. withanolides, fulvic acids, or the "Active" column next to a raw material) are "subs" of their parent ingredient. NEVER list them again as top-level ingredients.
@@ -178,7 +179,7 @@ JSON SHAPE (use null for anything missing)
  "secondary":{"label_material":str,"label_dimensions":str,"carton_material":str,"carton_dimensions":str,"carton_design":str,"leaflet":str(description if given, else "Yes" if a leaflet is included)},
  "organoleptic":{"description":str,"size":str,"color":str,"odour":str,"taste":str},
  "heavy_metals":{"lead":str,"cadmium":str,"mercury":str}},
-"actives":[{"name":str,"function":str,"amount":number,"unit":str,"basis":"per_unit"|"per_daily_dose"|"per_package"|"unknown","nrv":number,"min":number,"max":number,"page":int,
+"actives":[{"name":str,"function":str,"amount":number,"unit":str,"basis":"per_unit"|"per_daily_dose"|"per_package"|"unknown","nrv":number,"iu":number,"min":number,"max":number,"page":int,
   "subs":[{"name":str,"amount":number,"unit":str,"std":str,"min":number,"max":number}],"review":str}],
 "excipients":[{"name":str,"function":str,"amount":number,"unit":str,"basis":str,"page":int,"review":str}],
 "micro":[{"name":str,"limit":str}],
@@ -391,7 +392,7 @@ def find_evidence(name, hint_page, rows, row_tokens):
 # 4. LLM JSON -> editable tables
 # ----------------------------------------------------------------------------
 
-ACT_COLS = ["row_id", "name", "doc_name", "function", "amount", "unit", "amount_basis", "nrv_percent", "min_amount", "max_amount",
+ACT_COLS = ["row_id", "name", "doc_name", "function", "amount", "unit", "amount_basis", "nrv_percent", "iu", "min_amount", "max_amount",
             "page", "source_text", "needs_review", "review_reason"]
 SUB_COLS = ["row_id", "parent", "name", "doc_name", "amount", "unit", "standardization", "min_amount", "max_amount", "page", "source_text"]
 EXC_COLS = ["row_id", "name", "doc_name", "function", "amount", "unit", "amount_basis", "page", "source_text", "needs_review", "review_reason"]
@@ -505,7 +506,7 @@ def to_frames(data, all_pages, strip_formula=True):
     for i, a in enumerate(_objects(data.get("actives"), "actives", problems), start=1):
         pg, txt = ev(a.get("name"), a.get("page"))
         acts.append({"row_id": f"A{i}", "name": a.get("name"), "doc_name": document_name(a.get("name")), "function": a.get("function"), "amount": a.get("amount"),
-                     "unit": a.get("unit"), "amount_basis": a.get("basis") or "unknown", "nrv_percent": a.get("nrv"),
+                     "unit": a.get("unit"), "amount_basis": a.get("basis") or "unknown", "nrv_percent": a.get("nrv"), "iu": a.get("iu"),
                      "min_amount": a.get("min"), "max_amount": a.get("max"), "page": pg, "source_text": txt,
                      "needs_review": bool(a.get("review")), "review_reason": a.get("review")})
         for j, s in enumerate(_objects(a.get("subs"), f"subs of {clean(a.get('name')) or i}", problems), start=1):

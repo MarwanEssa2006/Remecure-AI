@@ -214,6 +214,13 @@ def shelf_life_text(value):
     return s if re.search(r"manufactur", s, re.I) else f"{s} from manufacturing date"
 
 
+def iu_text(row):
+    """'200 IU' when the row has International Units per unit (read from the TDS 'IU / drop' column), else ''.
+    Printed as is: IU per unit is never converted (unlike %NRV, which the TDS may give per daily dose)."""
+    v = to_float(row.get("iu"))
+    return f"{fmt_num(v)} IU" if v is not None and v > 0 else ""  # 0 / negative / text: never printed (validation blocks it)
+
+
 def nrv_per_unit(nrv, basis, daily_dose):
     """%NRV printed in the TDS -> %NRV for ONE unit (capsule / sachet).
     The TDS value is usually for the whole daily dose: 3 capsules a day -> divide by 3; 1 a day -> unchanged.
