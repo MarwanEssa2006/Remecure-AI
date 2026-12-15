@@ -31,8 +31,9 @@ from declarations import (build_hormone_free, build_registration, hormone_free_c
                           registration_countries)
 from common import clean, nrv_per_unit, same
 from docx_utils import docx_to_pdf
-from extract import (FALLBACK_MODELS, MAX_TRIES, MODEL, PRODUCT_GROUPS, PRODUCT_KEYS, QC_COLS, READONLY, cached_extract, conflict,
-                     find_reg_footnote, get_api_key, pages_to_prompt, product_evidence, read_pdf, select_pages, to_frames)
+from extract import (APP_DIR, FALLBACK_MODELS, MAX_TRIES, MODEL, PRODUCT_GROUPS, PRODUCT_KEYS, QC_COLS, READONLY, cached_extract,
+                     conflict, find_reg_footnote, get_api_key, pages_to_prompt, product_evidence, read_pdf, redact, select_pages,
+                     to_frames)
 from validate import NO_RESULTS_WARNING, FIELD_LABELS, detect_conflicts, diff_frames, validate, validate_coa
 from fps import build_fps
 
@@ -58,7 +59,8 @@ def load_templates(sidebar):
         if up:
             ss[f"tpl_{key}"] = up.getvalue()
         elif f"tpl_{key}" not in ss:
-            for path in paths:
+            for name in paths:
+                path = os.path.join(APP_DIR, name)  # next to app.py, whatever folder the app was started from
                 if os.path.exists(path):
                     with open(path, "rb") as f:
                         ss[f"tpl_{key}"] = f.read()
@@ -66,7 +68,7 @@ def load_templates(sidebar):
         if f"tpl_{key}" in ss:
             sidebar.success(f"{LABELS[key]} template loaded")
         else:
-            sidebar.error(f"{LABELS[key]} template not found. Upload it here or save it as '{paths[0]}'.")
+            sidebar.error(f"{LABELS[key]} template not found. Upload it here or save it next to app.py as '{paths[0]}'.")
 
 
 def pdf_pages(pdf_bytes):
@@ -88,9 +90,23 @@ def pdf_preview(pdf_bytes, resolution=60):
         return [p.to_image(resolution=resolution).original for p in pdf.pages]
 
 
+def reset_extraction(ss):
+    """Forget the current extraction, everything reviewed for it and every generated document. Called when a new
+    extraction starts, so a failed one never leaves the previous product on screen as if it belonged to the new file."""
+    old = ss.pop("ex", None)
+    if old:
+        ss.pop(f"coa_res_{old['id']}", None)  # COA lab results typed for the previous product
+    for kind in KINDS:
+        for suffix in ("docx", "notes", "pdf", "pdf_err", "preview", "sig"):
+            ss.pop(f"{kind}_{suffix}", None)
+
+
 def run_extraction(pdf, send_all, use_cache, strip_formula):
     ss = st.session_state
     t0 = time.time()
+    reset_extraction(ss)
+    # ids never repeat in a session: widget keys and the COA results store of an older extraction are never reused
+    ss["ex_counter"] = ss.get("ex_counter", 0) + 1
     with st.status("Extracting...", expanded=True) as status:
         st.write("Reading the PDF...")
         try:
@@ -108,18 +124,20 @@ def run_extraction(pdf, send_all, use_cache, strip_formula):
         try:
             data, raw, from_cache, used = cached_extract(prompt, use_cache, lambda n: box.write(f"Receiving answer... {n:,} characters"),
                                                          notify=lambda msg: st.write(msg))
-        except Exception as e:  # show the real error, never fake success
-            status.update(label=f"Extraction failed: {e}", state="error")
+            product, frames, conflicts = to_frames(data, pages, strip_formula)
+        except Exception as e:  # show the real error (without any key), never fake success
+            status.update(label=f"Extraction failed: {redact(e)}", state="error")
             return
-        product, frames, conflicts = to_frames(data, pages, strip_formula)
-        ss["ex"] = {"id": ss.get("ex", {}).get("id", 0) + 1, "pages": pages, "sent": [p["page"] for p in chosen], "raw": raw,
+        ss["ex"] = {"id": ss["ex_counter"], "pages": pages, "sent": [p["page"] for p in chosen], "raw": raw,
                     "product": product, "frames": frames, "conflicts": conflicts, "file": pdf.name,
-                    "footnote": find_reg_footnote(pages)}
-        for kind in KINDS:
-            for suffix in ("docx", "notes", "pdf", "pdf_err", "preview", "sig"):
-                ss.pop(f"{kind}_{suffix}", None)
+                    "file_sha": hashlib.sha1(pdf.getvalue()).hexdigest(), "footnote": find_reg_footnote(pages)}
         status.update(label=f"Done in {time.time() - t0:.1f}s" + (" (from cache)" if from_cache else f" - answered by {used}"),
                       state="complete")
+
+
+def md_safe(text):
+    """User-supplied text (file names) shown in markdown widgets without being interpreted as markdown / links."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~])", r"\\\1", str(text))
 
 
 def main():
@@ -160,7 +178,10 @@ def main():
         st.info("Upload a TDS and click Extract to begin.")
         return
     xid = ex["id"]
-    st.subheader(f"3. Review - {ex['file']}")
+    if pdf is not None and ex.get("file_sha") and hashlib.sha1(pdf.getvalue()).hexdigest() != ex["file_sha"]:
+        st.warning(f"The uploaded file '{md_safe(pdf.name)}' has not been extracted yet. Everything below still belongs to "
+                   f"'{md_safe(ex['file'])}' - click '2. Extract data' to work on the new file.")
+    st.subheader(f"3. Review - {md_safe(ex['file'])}")
     st.caption(f"Pages sent to the model: {ex['sent']} (of {len(ex['pages'])})")
 
     # ---- product fields (grouped)
@@ -363,23 +384,27 @@ def main():
                 else:
                     data, notes = build_hormone_free(ss["tpl_hsf"], product)
                     notes = notes + [f"{f['where']}: {f['issue']}" for f in hsf_flags]  # warnings to confirm
-                ss[f"{kind}_docx"], ss[f"{kind}_notes"], ss[f"{kind}_sig"] = data, notes, data_sig
+                kind_sig = hashlib.sha1((data_sig + hashlib.sha1(ss[f"tpl_{kind}"]).hexdigest()).encode()).hexdigest()
+                ss[f"{kind}_docx"], ss[f"{kind}_notes"], ss[f"{kind}_sig"] = data, notes, kind_sig
                 for suffix in ("pdf", "pdf_err", "preview"):
                     ss.pop(f"{kind}_{suffix}", None)
                 try:
                     with st.spinner("Making the PDF..."):
                         ss[f"{kind}_pdf"] = docx_to_pdf(data)
                 except Exception as pdf_err:  # the DOCX is still delivered
-                    ss[f"{kind}_pdf_err"] = str(pdf_err)
+                    ss[f"{kind}_pdf_err"] = redact(pdf_err)
                 if f"{kind}_pdf" in ss:
                     try:
                         ss[f"{kind}_preview"] = pdf_preview(ss[f"{kind}_pdf"])
                     except Exception:  # the preview is a convenience; the files are still delivered
                         ss.pop(f"{kind}_preview", None)
             except Exception as e:
-                col.error(f"Could not generate the {label}: {e}")
-        if f"{kind}_docx" in ss and (ss.get(f"{kind}_sig") != data_sig or blocked):
-            col.warning(f"The data changed after this {label} was generated, or it now has critical issues. "
+                col.error(f"Could not generate the {label}: {redact(e)}")
+        # a document is offered only for exactly this data AND this template
+        kind_sig = hashlib.sha1((data_sig + hashlib.sha1(ss.get(f"tpl_{kind}", b"")).hexdigest()).encode()).hexdigest()
+        if f"{kind}_docx" in ss and (ss.get(f"{kind}_sig") != kind_sig or blocked):
+            col.warning(f"The data changed after this {label} was generated (or its template was replaced), or it now has "
+                        "critical issues. "
                         "The old file is no longer offered - fix any issues and click Generate again.")
         elif f"{kind}_docx" in ss:
             b1, b2 = col.columns(2)

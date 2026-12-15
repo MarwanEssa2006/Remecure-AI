@@ -71,11 +71,6 @@ def remove_paragraph(paragraph):
     paragraph._p.getparent().remove(paragraph._p)
 
 
-def add_after(paragraph):
-    """Duplicate a paragraph right after itself, return the copy."""
-    new_p = copy.deepcopy(paragraph._p)
-    paragraph._p.addnext(new_p)
-    return Paragraph(new_p, paragraph._parent)
 
 
 def paragraph_copy_without_drawings(paragraph):

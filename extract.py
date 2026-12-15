@@ -21,14 +21,28 @@ try:  # .env is optional
 except ImportError:
     pass
 
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _env_number(name, default, cast, lo, hi):
+    """Numeric setting from the environment; a typo or out-of-range value falls back to the default instead of stopping
+    the whole app at import time."""
+    try:
+        v = cast(float(os.getenv(name, default)))
+    except (TypeError, ValueError):
+        return cast(default)
+    return v if lo <= v <= hi else cast(default)
+
+
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 # Tried in order when MODEL stays busy / unavailable. Use stable (non-preview) model names from Google AI Studio.
 FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash").split(",") if m.strip()]
-MAX_TRIES = int(os.getenv("GEMINI_MAX_TRIES", "3"))  # attempts per model
-TIMEOUT_MS = int(float(os.getenv("GEMINI_TIMEOUT_SEC", "90")) * 1000)
+MAX_TRIES = _env_number("GEMINI_MAX_TRIES", 3, int, 1, 10)  # attempts per model
+TIMEOUT_MS = int(_env_number("GEMINI_TIMEOUT_SEC", 90, float, 10, 600) * 1000)
 BACKOFF = [3, 8, 15]  # seconds to wait before attempt 2, 3, 4
 PROMPT_VERSION = "9"
-CACHE_DIR = os.getenv("COC_CACHE_DIR", ".cache")
+# Relative paths are anchored to the app folder, so the app behaves the same whatever folder it is started from.
+CACHE_DIR = os.path.join(APP_DIR, os.getenv("COC_CACHE_DIR", ".cache"))
 
 
 def get_api_key():
@@ -41,6 +55,19 @@ def get_api_key():
         return userdata.get("GEMINI_API_KEY")
     except Exception:
         return None
+
+
+_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}|AQ\.[0-9A-Za-z_\-]{20,}")
+
+
+def redact(text):
+    """Error text shown in the UI / logs with any API key (the configured one, or anything shaped like a Google key)
+    replaced by '***'."""
+    s = str(text)
+    key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
+    if len(key) >= 8:
+        s = s.replace(key, "***")
+    return _KEY_RE.sub("***", s)
 
 
 # ----------------------------------------------------------------------------
@@ -235,7 +262,7 @@ def call_llm(prompt_text, progress=None, notify=None):
             except Exception as ex:
                 last = ex
                 if _is_auth_error(ex):
-                    raise RuntimeError(f"Gemini rejected the API key ({ex}). Check GEMINI_API_KEY.") from ex
+                    raise RuntimeError(f"Gemini rejected the API key ({redact(ex)}). Check GEMINI_API_KEY.") from ex
                 if _is_missing_model(ex):
                     say(f"Model '{model}' was not found - trying the next one.")
                     break
@@ -248,14 +275,33 @@ def call_llm(prompt_text, progress=None, notify=None):
                 say(f"'{model}' is busy ({_err_code(ex) or 'temporary error'}). Retrying in {wait:.0f}s "
                     f"(attempt {attempt + 1} of {MAX_TRIES})...")
                 time.sleep(wait)
-    raise RuntimeError(f"All Gemini models are busy or unavailable right now. Last error: {last}")
+    raise RuntimeError(f"All Gemini models are busy or unavailable right now. Last error: {redact(last)}")
 
 
 def parse_json(raw):
-    a, b = raw.find("{"), raw.rfind("}")
+    """The model answer -> dict. Anything that is not ONE JSON object (a list, a cut-off answer, prose) is rejected with
+    a clear message instead of being half-used."""
+    text = (raw or "").strip()
+    if text.startswith("```"):  # tolerate a markdown fence around the JSON
+        text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text)
+    try:  # the whole answer is JSON (the normal case with response_mime_type=application/json)
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+        raise ValueError("The model's answer is JSON but not a JSON object (e.g. a list) - try again.")
+    except json.JSONDecodeError:
+        pass
+    a, b = text.find("{"), text.rfind("}")
     if a == -1 or b == -1:
-        raise ValueError("The model did not return JSON.")
-    return json.loads(raw[a : b + 1])
+        raise ValueError("The model did not answer with a JSON object (the answer may have been cut off). Try again.")
+    try:  # JSON wrapped in some text
+        data = json.loads(text[a : b + 1])
+    except json.JSONDecodeError as e:
+        raise ValueError(f"The model's answer is not valid JSON ({e.msg} at character {e.pos}); it may have been cut "
+                         "off. Try again.") from None
+    if not isinstance(data, dict):
+        raise ValueError("The model's answer is not a JSON object.")
+    return data
 
 
 def cached_extract(prompt_text, use_cache=True, progress=None, notify=None):
@@ -264,17 +310,26 @@ def cached_extract(prompt_text, use_cache=True, progress=None, notify=None):
     key = hashlib.sha256(f"{MODEL}|{PROMPT_VERSION}|{prompt_text}".encode()).hexdigest()[:32]
     path = os.path.join(CACHE_DIR, key + ".json")
     if use_cache and os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
-        if d.get("model", MODEL) == MODEL:  # older caches may hold a fallback answer under the primary model's key
-            return d["data"], d["raw"], True, d.get("model", MODEL)
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get("data"), dict) and d.get("model", MODEL) == MODEL:
+                # older caches may hold a fallback answer under the primary model's key: those are ignored
+                return d["data"], d.get("raw", ""), True, d.get("model", MODEL)
+        except (OSError, ValueError):  # damaged / half-written cache file: ignore it and ask the model again
+            pass
     data, raw, used = call_llm(prompt_text, progress, notify)
     # Only the primary model's answer is cached: a fallback answer (used while the primary is busy) must not become
     # the permanent answer for this TDS - live QA showed the fallback inventing assay limits.
     if used == MODEL:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"data": data, "raw": raw, "model": used}, f, ensure_ascii=False)
+        try:  # the cache is a convenience: failing to write it must not throw away an answer already paid for
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"data": data, "raw": raw, "model": used}, f, ensure_ascii=False)
+            os.replace(tmp, path)  # never leaves a half-written cache file behind
+        except OSError:
+            pass
     return data, raw, False, used
 
 
@@ -385,12 +440,36 @@ def clean_product_name(raw, strip_formula=True):
 
 
 def _g(d, key):
-    return (d or {}).get(key)
+    return d.get(key) if isinstance(d, dict) else None
+
+
+def _objects(value, label, problems):
+    """List of JSON objects from the model; anything else is dropped AND reported (never silently ignored)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        problems.append(f"'{label}' is not a list in the model answer and was ignored")
+        return []
+    bad = [v for v in value if not isinstance(v, dict)]
+    if bad:
+        problems.append(f"{len(bad)} entr{'y' if len(bad) == 1 else 'ies'} of '{label}' could not be read "
+                        f"(e.g. {str(bad[0])[:60]!r}) and were ignored - check the TDS for missing rows")
+    return [v for v in value if isinstance(v, dict)]
 
 
 def to_frames(data, all_pages, strip_formula=True):
-    p = data.get("product") or {}
+    """Model answer -> (product fields, editable tables, conflicts). An answer with an unexpected shape never crashes:
+    unreadable parts are dropped and reported as conflicts, which block generation until the reviewer resolves them."""
+    problems = []
+    if not isinstance(data, dict):
+        raise ValueError("The model's answer is not a JSON object.")
+    p = data.get("product") if isinstance(data.get("product"), dict) else {}
+    if data.get("product") is not None and not isinstance(data.get("product"), dict):
+        problems.append("'product' is not an object in the model answer and was ignored")
     pr, sec, org, hm = p.get("primary"), p.get("secondary"), p.get("organoleptic"), p.get("heavy_metals")
+    for label, part in (("primary", pr), ("secondary", sec), ("organoleptic", org), ("heavy_metals", hm)):
+        if part is not None and not isinstance(part, dict):
+            problems.append(f"'product.{label}' is not an object in the model answer and was ignored")
     product = {
         "name": p.get("name"), "display_name": clean_product_name(p.get("name"), strip_formula),
         "quantity": p.get("quantity_per_package"), "dosage_form": p.get("dosage_form"),
@@ -423,27 +502,27 @@ def to_frames(data, all_pages, strip_formula=True):
         return find_evidence(name, hint, rows, row_tokens)
 
     acts, subs, excs, micro, qc = [], [], [], [], []
-    for i, a in enumerate(data.get("actives") or [], start=1):
+    for i, a in enumerate(_objects(data.get("actives"), "actives", problems), start=1):
         pg, txt = ev(a.get("name"), a.get("page"))
         acts.append({"row_id": f"A{i}", "name": a.get("name"), "doc_name": document_name(a.get("name")), "function": a.get("function"), "amount": a.get("amount"),
                      "unit": a.get("unit"), "amount_basis": a.get("basis") or "unknown", "nrv_percent": a.get("nrv"),
                      "min_amount": a.get("min"), "max_amount": a.get("max"), "page": pg, "source_text": txt,
                      "needs_review": bool(a.get("review")), "review_reason": a.get("review")})
-        for j, s in enumerate(a.get("subs") or [], start=1):
+        for j, s in enumerate(_objects(a.get("subs"), f"subs of {clean(a.get('name')) or i}", problems), start=1):
             spg, stxt = ev(s.get("name"), pg or a.get("page"))
             subs.append({"row_id": f"S{i}.{j}", "parent": a.get("name"), "name": s.get("name"),
                          "doc_name": document_name(s.get("name")), "amount": s.get("amount"),
                          "unit": s.get("unit"), "standardization": s.get("std"), "min_amount": s.get("min"),
                          "max_amount": s.get("max"), "page": spg, "source_text": stxt})
-    for i, e in enumerate(data.get("excipients") or [], start=1):
+    for i, e in enumerate(_objects(data.get("excipients"), "excipients", problems), start=1):
         pg, txt = ev(e.get("name"), e.get("page"))
         excs.append({"row_id": f"E{i}", "name": e.get("name"), "doc_name": document_name(e.get("name")), "function": e.get("function"), "amount": e.get("amount"),
                      "unit": e.get("unit"), "amount_basis": e.get("basis") or "unknown", "page": pg, "source_text": txt,
                      "needs_review": bool(e.get("review")), "review_reason": e.get("review")})
-    for i, m in enumerate(data.get("micro") or [], start=1):
+    for i, m in enumerate(_objects(data.get("micro"), "micro", problems), start=1):
         pg, txt = ev(m.get("name"), None)
         micro.append({"row_id": f"M{i}", "name": m.get("name"), "limit": m.get("limit"), "page": pg, "source_text": txt})
-    for i, q in enumerate(data.get("qc") or [], start=1):  # COA quality-control parameters (specifications only)
+    for i, q in enumerate(_objects(data.get("qc"), "qc", problems), start=1):  # COA quality-control parameters (specifications only)
         pg, txt = ev(q.get("parameter"), None)
         qc.append({"row_id": f"Q{i}", "parameter": q.get("parameter"), "specification": q.get("specification"),
                    "method": q.get("method"), "page": pg, "source_text": txt})
@@ -451,7 +530,8 @@ def to_frames(data, all_pages, strip_formula=True):
     frames = {"actives": pd.DataFrame(acts, columns=ACT_COLS), "subs": pd.DataFrame(subs, columns=SUB_COLS),
               "excipients": pd.DataFrame(excs, columns=EXC_COLS), "micro": pd.DataFrame(micro, columns=MICRO_COLS),
               "qc": pd.DataFrame(qc, columns=QC_COLS)}
-    conflicts = [conflict(c.get("field"), c.get("note"), "model") for c in (data.get("conflicts") or [])]
+    conflicts = [conflict(c.get("field"), c.get("note"), "model") for c in _objects(data.get("conflicts"), "conflicts", problems)]
+    conflicts += [conflict("Model answer", msg, "model") for msg in problems]
     return product, frames, conflicts
 
 

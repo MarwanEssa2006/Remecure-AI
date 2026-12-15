@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .cache/
+*.tmp
+# local QA evidence holds supplier / customer documents: never publish it
+QA_Results/

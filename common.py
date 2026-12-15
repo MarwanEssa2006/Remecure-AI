@@ -54,17 +54,8 @@ def same(a, b):
     return clean(a) == clean(b)
 
 
-def form_plural_title(form):
-    """'capsule' -> 'Capsules'."""
-    f = clean(form)
-    if not f:
-        return ""
-    pl = f if f.lower().endswith("s") else f + "s"
-    return pl[0].upper() + pl[1:]
 
 
-def form_plural_lower(form):
-    return form_plural_title(form).lower()
 
 
 def unit_word(form, n, title=True):

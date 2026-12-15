@@ -1,32 +1,11 @@
-# Web Application
-streamlit
-
-# Google Gemini API
-google-genai
-
-# Document Processing
-python-docx
-docxcompose
-pdfplumber
-PyMuPDF
-pypdf
-lxml
-
-# Data Processing
-pandas
-numpy
-openpyxl
-
-# Image Processing
-Pillow
-
-# Environment & Configuration
-python-dotenv
-pydantic
-
-# HTTP Requests
-requests
-httpx
-
-# Reliability & Retry Handling
-tenacity
+# Only the packages the code imports, pinned to the versions the test suites passed with (2026-12-15).
+# Everything else (pydantic, httpx, numpy, pypdfium2...) is installed automatically by these.
+streamlit==1.67.0
+google-genai==3.6.1
+python-docx==1.2.0
+lxml==6.2.1
+pdfplumber==0.11.11
+PyMuPDF==2.2
+pandas==3.1.1
+Pillow==13.0.0
+python-dotenv==1.2.4
