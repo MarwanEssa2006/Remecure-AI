@@ -34,7 +34,7 @@ from docx_utils import docx_to_pdf
 from extract import (APP_DIR, FALLBACK_MODELS, MAX_TRIES, MODEL, PRODUCT_GROUPS, PRODUCT_KEYS, QC_COLS, READONLY, cached_extract,
                      conflict, find_reg_footnote, get_api_key, pages_to_prompt, product_evidence, read_pdf, redact, select_pages,
                      to_frames)
-from validate import NO_RESULTS_WARNING, FIELD_LABELS, detect_conflicts, diff_frames, validate, validate_coa
+from validate import NO_RESULTS_WARNING, FIELD_LABELS, detect_conflicts, diff_frames, how_to_fix, validate, validate_coa
 from fps import build_fps
 
 BASIS_OPTIONS = ["per_unit", "per_daily_dose", "per_package", "unknown"]
@@ -135,6 +135,24 @@ def run_extraction(pdf, send_all, use_cache, strip_formula):
                       state="complete")
 
 
+def show_critical(flags, headline):
+    """Each critical issue on its own: what is wrong, WHERE on this page to fix it and WHAT to write there."""
+    st.error(f"{len(flags)} {headline} Each one below says where to fix it and what to write.")
+    for i, f in enumerate(flags, 1):
+        h = how_to_fix(f)
+        st.markdown(f":red[**{i}. {md_safe(f['where'])}**] - {md_safe(f['issue'])}  \n"
+                    f"&nbsp;&nbsp;&nbsp;&nbsp;**Where to fix:** {md_safe(h['location'])}  \n"
+                    f"&nbsp;&nbsp;&nbsp;&nbsp;**What to do:** {md_safe(h['action'])}")
+
+
+def with_fix_columns(flags):
+    rows = []
+    for f in flags:
+        h = how_to_fix(f)
+        rows.append({**f, "where to fix": h["location"], "what to do": h["action"]})
+    return pd.DataFrame(rows)
+
+
 def md_safe(text):
     """User-supplied text (file names) shown in markdown widgets without being interpreted as markdown / links."""
     return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~])", r"\\\1", str(text))
@@ -186,8 +204,10 @@ def main():
 
     # ---- product fields (grouped)
     product = {}
+    bad_fields = ss.get(f"bad_fields_{xid}", set())  # product boxes named by a critical issue: their section opens
     for gi, (group, fields) in enumerate(PRODUCT_GROUPS.items()):
-        with st.expander(group, expanded=(gi == 0)):
+        with st.expander(group + ("  - fix needed here" if any(k in bad_fields for k, _ in fields) else ""),
+                         expanded=(gi == 0 or any(k in bad_fields for k, _ in fields))):
             cols = st.columns(3)
             for i, (key, label) in enumerate(fields):
                 product[key] = cols[i % 3].text_input(label, value=ex["product"].get(key) or "", key=f"p_{key}_{xid}")
@@ -277,14 +297,17 @@ def main():
     warn = [f for f in flags if f["severity"] == "WARNING"]
     info = [f for f in flags if f["severity"] == "INFO"]
     st.subheader("4. Validation")
+    fields_now = {h["field"] for h in map(how_to_fix, crit) if h.get("field")}
+    if fields_now != bad_fields:  # open the product sections that hold a critical field (one extra rerun)
+        ss[f"bad_fields_{xid}"] = fields_now
+        st.rerun()
     if crit:
-        st.error(f"{len(crit)} critical issue(s) - nothing can be generated until they are fixed.")
-        st.dataframe(pd.DataFrame(crit), width="stretch", hide_index=True)
+        show_critical(crit, "critical issue(s) - nothing can be generated until they are fixed.")
     else:
         st.success("No critical issues.")
     if warn:
-        st.warning(f"{len(warn)} warning(s) to review.")
-        st.dataframe(pd.DataFrame(warn), width="stretch", hide_index=True)
+        st.warning(f"{len(warn)} warning(s) to review (they do not block; the table says where each one is).")
+        st.dataframe(with_fix_columns(warn), width="stretch", hide_index=True)
     for f in info:
         st.info(f"{f['where']}: {f['issue']}")
     coa_statements_list = []
@@ -303,8 +326,10 @@ def main():
         st.warning(f"COA: {NO_RESULTS_WARNING} This does not block the COA.")
     with st.expander(f"COA checks ({len(coa_crit)} critical, {n_coa_warn} warning(s)) - apply to the COA only",
                      expanded=bool(coa_crit)):
+        if coa_crit:
+            show_critical(coa_crit, "COA critical issue(s) - only the COA is blocked.")
         if coa_flags:
-            st.dataframe(pd.DataFrame(coa_flags), width="stretch", hide_index=True)
+            st.dataframe(with_fix_columns(coa_flags), width="stretch", hide_index=True)
         else:
             st.caption("No COA-specific issues.")
 
@@ -312,8 +337,10 @@ def main():
     hsf_crit = [f for f in hsf_flags if f["severity"] == "CRITICAL"]
     with st.expander(f"Hormones-Steroids Free checks ({len(hsf_crit)} critical, {len(hsf_flags) - len(hsf_crit)} warning(s)) "
                      "- apply to that certificate only", expanded=bool(hsf_crit)):
+        if hsf_crit:
+            show_critical(hsf_crit, "critical issue(s) - only the Hormones-Steroids Free Certificate is blocked.")
         if hsf_flags:
-            st.dataframe(pd.DataFrame(hsf_flags), width="stretch", hide_index=True)
+            st.dataframe(with_fix_columns(hsf_flags), width="stretch", hide_index=True)
         else:
             st.caption("No ingredient in the TDS contradicts the declaration (hormones, steroids, psychotropic drugs, "
                        "alcohol, pork derivatives).")

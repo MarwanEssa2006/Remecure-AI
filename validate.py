@@ -468,3 +468,107 @@ def diff_frames(label, orig, edited):
         if rid not in seen:
             changes.append(f"{label}: deleted row {rid} ('{clean(o.loc[rid].get('name'))}')")
     return changes
+
+
+# ----------------------------------------------------------------------------
+# Where to fix / what to do: every issue points at the exact place on the page and says what to write there
+# ----------------------------------------------------------------------------
+
+_CORE_LABELS = {"Product name": "name", "Name used in documents": "display_name", "Quantity per package": "quantity",
+                "Dosage form": "dosage_form", "Dosage form weight": "unit_weight_value", "Weight unit": "unit_weight_unit",
+                "Weight tolerance": "tolerance"}
+_TABLES = {"Active": "Active ingredients", "Sub-component": "Standardized compounds / sub-components",
+           "Excipient": "Excipients", "Micro": "Microbiological specification (FPS)",
+           "COA QC": "Quality-control parameters (COA)"}
+
+
+def field_location(key):
+    """'3. Review > Core (COC + FPS) > Weight tolerance (%)' for a product field key."""
+    group = next((g for g, items in PRODUCT_GROUPS.items() if any(k == key for k, _ in items)), "Product")
+    return f"3. Review > section '{group}' > box '{FIELD_LABELS.get(key, key)}'"
+
+
+def how_to_fix(flag):
+    """{'location', 'action', 'field'} for a validation flag. 'field' = product field key when the fix is in a product
+    box (the app opens that section)."""
+    where, issue = clean(flag.get("where")), clean(flag.get("issue"))
+    loc = lambda k: {"location": field_location(k), "field": k}
+
+    def row(kind, name, column, action):
+        table = _TABLES.get(kind, kind)
+        return {"location": f"3. Review > table '{table}' > row '{name}' > column '{column}'", "action": action, "field": None}
+
+    if where == "Source document":
+        return {"location": "1. Upload the TDS (PDF)", "field": None,
+                "action": "Upload the supplier's Technical Data Sheet, not a COC / FPS / COA made from it, then click Extract."}
+    if where.startswith("Conflict"):
+        return {"location": f"3. Review > box 'Conflicts' > '{issue.split(':')[0].replace('Unresolved - ', '')}'", "field": None,
+                "action": "Correct the data so the conflict disappears, OR write in 'Resolution' what you checked in the TDS "
+                          "and what you decided, then tick 'Resolved'."}
+    if where == "Product":
+        m = re.match(r"(.+?) (is missing|must be a positive number)$", issue)
+        if m and m.group(1) in _CORE_LABELS:
+            k = _CORE_LABELS[m.group(1)]
+            what = "a number greater than 0, exactly as printed in the TDS" if "number" in m.group(2) or k in (
+                "quantity", "unit_weight_value") else "the value exactly as printed in the TDS"
+            return {**loc(k), "action": f"Type {what}."}
+        if "tolerance belongs to another weight" in issue:
+            return {**loc("tolerance"), "action": "Delete the tolerance (leave the box empty) - the weight is then printed "
+                                                  "without a ± range. Or correct 'Dosage form weight' if it is wrong."}
+        if "stray '0'" in issue:
+            return {**loc("display_name"), "action": "Remove the lone '0' from the name."}
+    if where == "NRV":
+        if "daily dose" in issue:
+            return {**loc("daily_dose"), "action": "Type the number of units per day from the TDS daily-dose row (e.g. 2)."}
+        return {**loc("nrv_basis"), "action": "Type per_daily_dose (if the TDS footnote says %NRV is for the daily dose) or "
+                                              "per_unit (if it is per capsule / sachet / unit)."}
+    if where == "Actives" and "No active" in issue:
+        return {"location": "3. Review > table 'Active ingredients'", "field": None,
+                "action": "Add the active ingredients from the TDS formula table (+ button at the bottom of the table)."}
+    m = re.match(r"(Active|Sub-component|Excipient|Micro|COA QC): (.*)", where)
+    if m:
+        kind, name = m.group(1), m.group(2)
+        if issue == "Name is missing" or issue == "Parameter name is missing":
+            col = "parameter" if kind == "COA QC" else "name"
+            return row(kind, name, col, "Type the name as printed in the TDS, or delete the empty row (select it, Delete).")
+        if issue.startswith("Amount is missing"):
+            return row(kind, name, "amount", "Type the amount per unit as printed in the TDS formula table (number only).")
+        if issue == "Unit is missing":
+            return row(kind, name, "unit", "Type the unit printed in the TDS (mg, mcg, g...).")
+        if issue.startswith("Amount basis"):
+            return row(kind, name, "amount_basis", "Choose per_unit after checking that the TDS amount is for ONE unit. "
+                                                   "If the TDS amount is per day / per package, convert it first.")
+        if issue.startswith("Function"):
+            return row(kind, name, "function", "Delete the function (leave empty) or type the function exactly as the TDS "
+                                               "writes it, e.g. 'anti-caking agent'.")
+        if issue == "%NRV is not a number":
+            return row(kind, name, "nrv_percent", "Type the %NRV as a number (e.g. 150), or leave it empty.")
+        if "is not a number" in issue:
+            col = issue.split()[0]
+            return row(kind, name, col, "Type a number, or leave it empty.")
+        if issue.startswith("Limits"):
+            return row(kind, name, "min_amount / max_amount", "Type the min / max printed for THIS ingredient in the TDS "
+                                                              "composition table, or leave both empty. Never calculate them.")
+        if issue.startswith("Parent"):
+            return row(kind, name, "parent", "Type the parent's name exactly as in the 'Active ingredients' table "
+                                             "(copy it), or delete this row.")
+        if issue.startswith("Same name"):
+            return row(kind, name, "name", "This compound is also listed as an active ingredient: delete one of the two "
+                                           "rows so it is not counted twice.")
+    m = re.match(r"COA result: (.*?) - (.*)", where)
+    if m:
+        loc_coa = f"3. Review > 'COA analytical results' > row '{m.group(2)}'"
+        if "no lab report reference" in issue:
+            return {"location": loc_coa + " > column 'lab_reference'", "field": None,
+                    "action": "Type the lab report number of the batch analysis, or clear the result."}
+        if "specification limit itself" in issue:
+            return {"location": loc_coa + " > column 'result'", "field": None,
+                    "action": "Type the value measured on the batch (from the lab report), not the specification."}
+    if where.startswith("TDS page"):
+        return {"location": "The TDS itself", "field": None,
+                "action": "Ask the supplier / Regulatory to confirm; this certificate cannot be issued while the TDS says this."}
+    m = re.match(r"(Active|Sub-component|Excipient): (.*)", where)
+    if m:  # Hormones-Steroids Free checks on an ingredient
+        return row(m.group(1), m.group(2), "name", "This ingredient contradicts the certificate. If the name is wrong, "
+                                                   "correct it to the TDS wording; otherwise the certificate cannot be issued.")
+    return {"location": where or "3. Review", "field": None, "action": "Check this point against the TDS and correct it."}
