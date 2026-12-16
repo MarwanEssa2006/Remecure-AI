@@ -12,7 +12,7 @@ from collections import Counter
 
 import pandas as pd
 
-from common import clean, document_name, english_from_tds, english_half, looks_spanish
+from common import clean, document_name, english_from_tds, english_half, fmt_num, looks_spanish, to_float
 
 try:  # .env is optional
     from dotenv import load_dotenv
@@ -545,6 +545,8 @@ def to_frames(data, all_pages, strip_formula=True):
         if k not in NUMERIC_TEXT and product[k]:
             product[k] = english_text(product[k], all_pages)
     fix_package_unit(product)
+    for k in ("net_content", "net_content_labeling"):  # English decimal point: '46,2 gr' -> '46.2 gr' (same number)
+        product[k] = re.sub(r"\d[\d.]*,\d+", lambda m: fmt_num(to_float(m.group(0))), product[k] or "")
     product["coa_packaging"] = ", ".join(clean(product.get(x)) for x in ("pkg_type", "pkg_material", "pkg_color",
                                                                          "pkg_dimensions") if clean(product.get(x)))
 
