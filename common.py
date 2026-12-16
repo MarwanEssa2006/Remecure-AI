@@ -139,7 +139,7 @@ def in_numbers(value, nums):
 # Supplier internal codes: '(2-CORDYCEPS.7)', '(6-AC.CELULOSA.102)r', '(6-AG.ESTEARATO.MG)', '(Red46/Red46)'.
 # Deliberately narrow so '(2.5%)', '(E-172)', '(5-MTHF)', '(Cel 102)' are never touched.
 # PDF text extraction sometimes inserts a space after the hyphen: '(6- AG.DIOXIDOSILICIO)'.
-_CODE_RE = re.compile(r"\s*\((?:\d+-\s?[A-Z][A-Z0-9]*\.[A-Z0-9.]+|[A-Za-z]+\d+/[A-Za-z]+\d+)\)[a-z]?(?!\w)")
+_CODE_RE = re.compile(r"\s*\((?:\d+-\s?[A-Z][A-Z0-9]*(?:[.\-][A-Z0-9.,%]+)+|\d+-\s?[A-Z]{6,}|[A-Za-z]+\d+/[A-Za-z]+\d+)\)[a-z]?(?!\w)")
 _FUNCTION_RE = re.compile(r"\s*\((?:[a-z\- ]*agent|sweeteners?|flavou?rings?|preservatives?|colou?rs?|emulsifiers?|"
                           r"antioxidants?|thickeners?|stabili[sz]ers?|acidity regulators?|humectants?)\)", re.I)
 _MARK_RE = re.compile(r"\s*\(\*+\)")
@@ -174,10 +174,87 @@ def _sentence_case(s):
     return out
 
 
+# ---------------------------------------------------------------------------- English halves of bilingual TDS text
+# Words that show a text is (still) the Spanish half of an 'ES // EN' TDS line.
+SPANISH_WORDS = re.compile(
+    r"\b(ra[ií]z|extracto|seco|[áa]cidos?|celulosa|di[oó]xido|estearato|c[áa]psulas?|vegetal|agente|polisac[áa]ridos|"
+    r"adenosina|manitol|whitan[óo]lidos|estuche|gramos|envase|tapa|tap[oó]n|etiqueta|caja|cartón|prospecto|frasco|"
+    r"vidrio|blanco|[áa]mbar|aportado|cliente|papel|colores|l[ií]quido|polvo|sobres?|conservar|lugar|fresco|"
+    r"a[ñn]os|fecha|fabricaci[oó]n|dise[ñn]o|s[oó]lido|tama[ñn]o|algod[oó]n|bolsa|transparente|rosca|sello|"
+    r"inducci[oó]n|polipropileno|cuatricromia|acabado|brillo|ausencia|bacterias|mes[oó]filas|mohos|levaduras|"
+    r"bisglicinato|gluconato|clorhidrato|piridoxina|parte|a[ée]rea|antiaglomerante|"
+    r"carga|recubrimiento|verde|semitransparente|ufc|valer[ée]nicos|flavonoides|melatonina|vitamina|magnesio|hierro|"
+    r"cinc|curcuminoides|pildoreros?|complemento|alimenticio|hidroxipropil\w*|formato|apariencia|olor|sabor|"
+    r"caracter[ií]stico|cumple|tipo|relleno|conforme|contenido|m[aá]ximo|al[ée]rgenos|anexo|metales|pesados|"
+    r"tratamiento|irradiaci[oó]n|libre|pesticidas|plaguicidas|nanomateriales|acondicionamiento|primario|producto|"
+    r"fabricado|cumplimiento|requisitos|legislaci[oó]n|seguridad|alimentaria|hidrocarburos|arom[aá]ticos|"
+    r"polic[ií]clicos|ogm|del?(?=\s+[a-záéíóúñ]))\b", re.I)  # 'de' only as a word: 'de silicio', not 'de-ionised' 
+_PAIR = re.compile(r"\s*//\s*")
+
+
+def looks_spanish(text):
+    """Supplier codes such as '(5-BISGLICINATO.MG20)' are ignored: they are not words of the printed name."""
+    return bool(SPANISH_WORDS.search(_CODE_RE.sub("", clean(text))))
+
+
+def english_half(text):
+    """English half of a bilingual 'ES // EN' TDS value, taken from the value itself (never translated):
+    'Blanco // White' -> 'White'; 'Algodón // Cotton Bolsa silica-gel // Silica-gel bag' -> 'Cotton, Silica-gel bag';
+    'Bisglicinato de Magnesio 20% CD / Magnesium bisglicinate 20% DC' -> 'Magnesium bisglicinate 20% DC'.
+    Anything it cannot split safely is returned unchanged (and the checks flag it if it still looks Spanish)."""
+    s = clean(text)
+    parts = [p.strip() for p in _PAIR.split(s)]
+    if len(parts) >= 2 and not looks_spanish(parts[0]):
+        # 'PVDC // Aluminium' is two materials, not a translation: only a Spanish left side is dropped.
+        # 'Curcuminoids // Curcuminoids' (both halves the same) is printed once.
+        return parts[0] if len(parts) == 2 and norm(parts[0]) == norm(parts[1]) else s
+    if len(parts) == 2:
+        return parts[1] if parts[1] and not looks_spanish(parts[1]) else s
+    if len(parts) > 2:  # several pairs in one value: each middle part is '<English of pair k> <Spanish of pair k+1>'
+        out = []
+        for mid in parts[1:-1]:
+            words = mid.split()
+            cut = next((i for i in range(1, len(words)) if looks_spanish(words[i])), None)
+            if cut is None:
+                return s
+            out.append(" ".join(words[:cut]))
+        out.append(parts[-1])
+        return s if any(looks_spanish(o) or not o for o in out) else ", ".join(out)
+    m = re.match(r"^(.+?)\s+/\s+(.+)$", s)  # single slash, only when the left side is clearly Spanish
+    if m and looks_spanish(m.group(1)) and not looks_spanish(m.group(2)):
+        return m.group(2).strip()
+    return s
+
+
+_LABEL_STOP = re.compile(r"\s+(?:\(Dise|Tama[ñn]o\b|Dise[ñn]o\b|Dimensiones\b|Material:|Otros\b|Material\b\s*//|"
+                         r"[A-ZÁÉÍÓÚ][\wáéíóúñ ]{0,30}?\s*//)")
+
+
+def english_from_tds(value, pages):
+    """A value that is still Spanish -> the English text that follows it after '//' (or '/') in the TDS itself
+    ('Blanco' -> 'White' from 'Color // Colour Blanco // White'). Table cells first, then text lines. If no English
+    half is printed next to it, the value is returned unchanged (and stays flagged for the reviewer)."""
+    v = clean(value)
+    if not v or not looks_spanish(v):
+        return v
+    pat = re.compile(r"(?<!\w)" + r"\s+".join(map(re.escape, v.split())) + r"\s*/{1,2}\s*(.+)", re.I)
+    blobs = [c for p in pages or [] for t in p.get("tables", []) for r in t for c in r if c] + \
+            [ln for p in pages or [] for ln in p.get("text", "").splitlines()]
+    for b in blobs:
+        m = pat.search(clean(b))
+        if not m:
+            continue
+        tail = re.sub(r"(\w-)\s+(?:Material:|Tama[ñn]o|Color)\s+", r"\1", m.group(1))  # 'Four- Material: colour'
+        eng = _LABEL_STOP.split(" " + tail)[0].strip(" .;,")
+        if eng and not looks_spanish(eng) and not eng.endswith("-"):
+            return eng
+    return v
+
+
 def document_name(name):
     """TDS ingredient name -> name printed in the COC / FPS: supplier codes, '(bulking agent)'-style function
     repeats (the function has its own column) and '(*)' markers removed; ALL-CAPS names put in sentence case."""
-    s = clean(name)
+    s = english_half(clean(name))  # 'Gluconato de Zinc // Zinc gluconate (5-GLUCONATO.ZN)' -> 'Zinc gluconate (...)'
     s = _CODE_RE.sub("", s)
     s = _FUNCTION_RE.sub("", s)
     s = _MARK_RE.sub("", s)

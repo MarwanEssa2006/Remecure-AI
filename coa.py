@@ -13,6 +13,7 @@ from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 
 from common import (clean, fmt_amount, iu_text, fmt_num, heading_text, norm, printed_name, shelf_life_text, sub_label, to_float, unit_word,
                     units_per_package_text, weight_sentence)
@@ -161,6 +162,60 @@ def statement_supported(text, pages):
             if _overlap(words, _tokens(blob)) >= (0.7 if ids else 0.9):
                 return True
     return False
+
+
+def tds_declarations(pages):
+    """The declarations the TDS itself prints in its 'Additional information' table, in English (the English half of
+    each 'ES // EN' row, plus its status such as 'COMPLIES'). Footnotes about the manufacturer are skipped."""
+    from common import english_half, looks_spanish
+
+    out = []
+    for p in pages or []:
+        for t in p.get("tables", []):
+            if not t or not re.search(r"additional information", " ".join(t[0]), re.I):
+                continue
+            for r in t[1:]:
+                cells = [clean(c) for c in r if clean(c)]
+                if not cells or re.match(r"^\d+\s", cells[0]) or re.search(r"rioja nature pharma", cells[0], re.I):
+                    continue
+                text = english_half(cells[0])
+                status = english_half(cells[1]) if len(cells) > 1 else ""
+                if "//" in text or looks_spanish(text) or (status and looks_spanish(status)):
+                    continue  # no clean English half: never printed half-translated
+                text = re.sub(r"\s+", " ", f"{text} {status}").strip()
+                if text not in out:
+                    out.append(text)
+    return out
+
+
+def _covered(declaration, kept):
+    """A TDS declaration is already printed when a kept template declaration says the same thing."""
+    from extract import _overlap, _tokens
+
+    a = _tokens(declaration)
+    return any(a and (_overlap(a, _tokens(k)) >= 0.6 or _overlap(_tokens(k), a) >= 0.8) for k in kept)
+
+
+def _write_declaration(tc, text):
+    """'Allergens (Reg. EU 1169/2011 - Annex II) COMPLIES' -> subject and status bold, the reference in normal weight
+    (the template's own style)."""
+    p = Paragraph(tc.findall(qn("w:p"))[0], None)
+    for extra in tc.findall(qn("w:p"))[1:]:
+        tc.remove(extra)
+    m = re.match(r"^(.*?)(\s*\(.*\))(.*)$", text)
+    parts = [(m.group(1), True), (m.group(2), False), (m.group(3), True)] if m else [(text, True)]
+    runs = p.runs
+    proto = copy.deepcopy(runs[0]._r) if runs else None
+    for r in runs:
+        r._r.getparent().remove(r._r)
+    for chunk, bold in parts:
+        if not chunk:
+            continue
+        r_el = copy.deepcopy(proto) if proto is not None else OxmlElement("w:r")
+        p._p.append(r_el)
+        run = Run(r_el, p)
+        run.text = chunk
+        run.bold = bold
 
 
 def coa_statements(template_bytes):
@@ -356,14 +411,25 @@ def build_coa(template_bytes, product, actives, subs, micro, qc, results=None, p
     last = t_add.rows[-1]
     if "[Additional information" in last.cells[0].text:
         t_add._tbl.remove(last._tr)
-    dropped = []
+    dropped, kept = [], []
+    proto_row = copy.deepcopy(t_add.rows[1]._tr) if len(t_add.rows) > 1 else None
     for row in list(t_add.rows)[1:]:
         text = clean(row.cells[0].text)
         if text and not statement_supported(text, pages):
             t_add._tbl.remove(row._tr)
             dropped.append(text[:70] + ("..." if len(text) > 70 else ""))
+        elif text:
+            kept.append(text)
     if dropped:
-        notes.append(f"{len(dropped)} declaration(s) not stated in the TDS were left out: " + " | ".join(dropped))
+        notes.append(f"{len(dropped)} template declaration(s) not stated in the TDS were left out: " + " | ".join(dropped))
+    # the TDS's own declarations that no kept template line already says, printed in the TDS's English wording
+    added = [d for d in tds_declarations(pages) if not _covered(d, kept)]
+    for d in added if proto_row is not None else []:
+        tr = copy.deepcopy(proto_row)
+        _write_declaration(tr.findall(qn("w:tc"))[0], d)
+        t_add._tbl.append(tr)
+    if added:
+        notes.append(f"{len(added)} declaration(s) copied from the TDS: " + " | ".join(a[:60] for a in added))
     if len(t_add.rows) <= 1:  # only the 'Additional information:' heading is left
         t_add._tbl.getparent().remove(t_add._tbl)
         t_add = None

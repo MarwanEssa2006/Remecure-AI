@@ -140,7 +140,8 @@ def hormone_free_checks(product, actives, subs, excs, pages):
         for pat, sev, why in _INGREDIENT_RULES:
             if why.startswith("contains an 'alcohol'") and re.search(r"ethanol|ethyl alcohol", name, re.I):
                 continue
-            if re.search(rf"\b({pat})\b", name, re.I):
+            # Spanish / Latin spellings count too: 'Melatonina', 'testosterona', 'progesterona' (MyoCure TDS, live QA)
+            if re.search(rf"\b({pat})(?:a|e|o|as|es|os)?\b", name, re.I):
                 flags.append({"severity": sev, "where": f"{where}: {clean(r.get('name'))}",
                               "issue": f"Ingredient looks {why}: contradicts 'free from hormones, steroids, psychotropic "
                                        "drugs, alcohol & pork derivatives'." if sev == "CRITICAL" else f"Ingredient {why}."})

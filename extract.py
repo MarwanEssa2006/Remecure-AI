@@ -12,7 +12,7 @@ from collections import Counter
 
 import pandas as pd
 
-from common import clean, document_name
+from common import clean, document_name, english_from_tds, english_half, looks_spanish
 
 try:  # .env is optional
     from dotenv import load_dotenv
@@ -342,7 +342,10 @@ def cached_extract(prompt_text, use_cache=True, progress=None, notify=None):
 def _tokens(s):
     s = unicodedata.normalize("NFKD", clean(s).lower())
     s = "".join(c for c in s if not unicodedata.combining(c))
-    return set(re.findall(r"[a-z0-9]{3,}", s))
+    # vitamin letters with their number (b1, b6, b12, d3, k2) are kept, so 'Vitamin B1' never matches a 'Vitamin B12' row
+    toks = set(re.findall(r"[a-z0-9]{3,}|\b[a-z]\d{1,2}\b", s))
+    toks |= {"vit" + m for m in re.findall(r"\bvitamin[ae]?\s+([a-z]\d{0,2})\b", s)}  # 'Vitamin C' != 'Vitamin B12'
+    return toks
 
 
 def build_rows(pages):
@@ -423,21 +426,64 @@ PRODUCT_GROUPS = {
     "COA": [("coa_packaging", "Packaging description (COA) - built from the primary packaging fields")],
 }
 PRODUCT_KEYS = [k for g in PRODUCT_GROUPS.values() for k, _ in g]
+NUMERIC_TEXT = {"quantity", "unit_weight_value", "tolerance", "daily_dose", "nrv_basis", "name"}  # not translated
+
+
+_FORM_WORDS = r"(sachets?|capsules?|caps|tablets?|softgels?|droppers?|drops|bottles?|vials?|micro-?pellets?)"
 
 
 def clean_product_name(raw, strip_formula=True):
-    """'CANNON FORMULA 0' -> 'CANNON'; 'NOVARIUS_sachets' -> 'NOVARIUS' (stray '0' cells and packaging words removed)."""
+    """'CANNON FORMULA 0' -> 'CANNON'; 'NOVARIUS_sachets' -> 'NOVARIUS'; 'MICROPELLET_HEMOCURE' -> 'HEMOCURE'
+    (stray '0' cells and packaging / format words removed at either end)."""
     s = clean(raw).replace("_", " ")
     for _ in range(4):
         before = s
         s = " ".join(t for t in s.split() if not re.fullmatch(r"0+", t))  # a lone 0 is never part of a name
-        s = re.sub(r"\s+(sachets?|capsules?|caps|tablets?|softgels?|droppers?|drops|bottles?|vials?)$", "", s, flags=re.I)
+        s = re.sub(rf"\s+{_FORM_WORDS}$", "", s, flags=re.I)
+        s = re.sub(rf"^{_FORM_WORDS}\s+(?=\S)", "", s, flags=re.I)
         if strip_formula:
             s = re.sub(r"\s+formula$", "", s, flags=re.I)
         s = s.strip()
         if s == before:
             break
     return s
+
+
+SOLID_FORMS = re.compile(r"capsule|caps|tablet|softgel|sachet|stick|gumm|lozenge|caplet|pill|chewable|vegicap", re.I)
+CONTAINERS = re.compile(r"^(bottles?|jars?|box(es)?|blisters?|cases?|pots?|tubes?|packs?|cartons?|bags?|containers?|"
+                        r"pill ?boxes|pildoreros?)$", re.I)
+
+
+def fix_package_unit(product):
+    """For capsules / tablets / sachets the quantity per package counts the units ('Caps per package 60'), not the
+    container: 60 Capsules, never 60 Bottles. Liquids keep their container (1 Bottle of drops)."""
+    form, unit = clean(product.get("dosage_form")), clean(product.get("package_unit"))
+    if form and SOLID_FORMS.search(form) and (not unit or CONTAINERS.match(unit)):
+        product["package_unit"] = form
+    return product
+
+
+_LIMIT_NMT = re.compile(r"^(?:≤|<=|<|nmt|not more than|max\.?|máx\.?)\s*(10\S*?)\s*(?:ufc|cfu)\s*/?\s*(g|ml)\b\.?$", re.I)
+_LIMIT_ABSENT = re.compile(r"^(?:ausencia|absence|absent|should be absent)\s+(?:en|in)\s+(\d+(?:[.,]\d+)?)\s*(g|ml)\b\.?$", re.I)
+
+
+def micro_limit_text(limit):
+    """Microbiology limits in English, one style for every TDS: '≤ 10⁶ufc / g' -> 'Not more than 10⁶ cfu/g';
+    'Ausencia en 25 g // Absence en 25 g' -> 'Should be absent in 25 g'. Anything else is kept as printed."""
+    s = english_half(limit)
+    m = _LIMIT_NMT.match(s)
+    if m:
+        return f"Not more than {m.group(1)} cfu/{m.group(2).lower()}"
+    m = _LIMIT_ABSENT.match(s)
+    if m:
+        return f"Should be absent in {m.group(1)} {m.group(2).lower()}"
+    return s.replace("ufc", "cfu")
+
+
+def english_text(value, pages):
+    """A printed text value in English: the English half of 'ES // EN', else the English printed next to it in the TDS."""
+    v = english_half(value)
+    return english_from_tds(v, pages) if looks_spanish(v) else v
 
 
 def _g(d, key):
@@ -495,6 +541,12 @@ def to_frames(data, all_pages, strip_formula=True):
     product["coa_packaging"] = ", ".join(clean(x) for x in (_g(pr, "type"), _g(pr, "material"), _g(pr, "color"),
                                                              _g(pr, "dimensions")) if clean(x))
     product = {k: clean(product.get(k)) for k in PRODUCT_KEYS}
+    for k in PRODUCT_KEYS:  # every printed text in English, taken from the TDS's own English half
+        if k not in NUMERIC_TEXT and product[k]:
+            product[k] = english_text(product[k], all_pages)
+    fix_package_unit(product)
+    product["coa_packaging"] = ", ".join(clean(product.get(x)) for x in ("pkg_type", "pkg_material", "pkg_color",
+                                                                         "pkg_dimensions") if clean(product.get(x)))
 
     rows = build_rows(all_pages)
     row_tokens = [_tokens(r[1]) for r in rows]
@@ -522,10 +574,13 @@ def to_frames(data, all_pages, strip_formula=True):
                      "needs_review": bool(e.get("review")), "review_reason": e.get("review")})
     for i, m in enumerate(_objects(data.get("micro"), "micro", problems), start=1):
         pg, txt = ev(m.get("name"), None)
-        micro.append({"row_id": f"M{i}", "name": m.get("name"), "limit": m.get("limit"), "page": pg, "source_text": txt})
+        name = english_text(m.get("name"), all_pages)
+        name = re.sub(r"(?i)^enterobacterias$", "Enterobacteria", clean(name))
+        micro.append({"row_id": f"M{i}", "name": name, "limit": micro_limit_text(m.get("limit")), "page": pg, "source_text": txt})
     for i, q in enumerate(_objects(data.get("qc"), "qc", problems), start=1):  # COA quality-control parameters (specifications only)
         pg, txt = ev(q.get("parameter"), None)
-        qc.append({"row_id": f"Q{i}", "parameter": q.get("parameter"), "specification": q.get("specification"),
+        qc.append({"row_id": f"Q{i}", "parameter": english_text(q.get("parameter"), all_pages),
+                   "specification": english_text(q.get("specification"), all_pages),
                    "method": q.get("method"), "page": pg, "source_text": txt})
 
     frames = {"actives": pd.DataFrame(acts, columns=ACT_COLS), "subs": pd.DataFrame(subs, columns=SUB_COLS),

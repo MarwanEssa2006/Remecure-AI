@@ -6,8 +6,9 @@ Severity:  CRITICAL -> blocks generation (missing core data, unsupported values,
 import math
 import re
 
-from common import UNIT_TO_MG, clean, fmt_num, in_numbers, norm, numbers_in, package_unit, same, to_float
-from extract import PRODUCT_GROUPS, READONLY, _overlap, _tokens, build_rows, conflict, tds_tokens, wording_in_tds
+from common import UNIT_TO_MG, clean, fmt_num, in_numbers, looks_spanish, norm, numbers_in, package_unit, same, to_float
+from extract import (CONTAINERS, PRODUCT_GROUPS, READONLY, SOLID_FORMS, _overlap, _tokens, build_rows, conflict, tds_tokens,
+                     wording_in_tds)
 
 # FPS fields: if the TDS does not give them they are simply left blank (never a blocker).
 FPS_OPTIONAL = [k for g, items in PRODUCT_GROUPS.items() if g.startswith("FPS") for k, _ in items]
@@ -191,7 +192,7 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
         if d and wording_in_tds(d, _tokens(r.get("name"))) < 1.0:
             add("WARNING", where, f"Name printed in the documents ('{d}') has words that are not in the TDS name - check it")
         printed = d or clean(r.get("name"))
-        if SPANISH_RE.search(printed):  # live QA: the fallback model returned the Spanish half of 'ES // EN' lines
+        if SPANISH_RE.search(printed) or looks_spanish(printed):  # live QA: the fallback model returned the Spanish half of 'ES // EN' lines
             add("WARNING", where, f"Name printed in the documents looks Spanish ('{printed[:60]}') - the TDS lines are "
                                   "'ES // EN': use the English half")
 
@@ -248,6 +249,21 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
 
     check_tolerance_owner()
 
+    # quantity per package of capsules / tablets counts the units, not the container ('60 Bottles' is never right)
+    form, punit = clean(product.get("dosage_form")), clean(product.get("package_unit"))
+    if form and SOLID_FORMS.search(form) and CONTAINERS.match(punit) and (to_float(product.get("quantity")) or 0) > 1:
+        add("CRITICAL", "Product", f"Package unit '{punit}' with quantity {clean(product.get('quantity'))}: for "
+                                   f"{form.lower()}s the quantity counts the {form.lower()}s, so the documents would say "
+                                   f"'{clean(product.get('quantity'))} {punit}s' - set the package unit to '{form}'")
+    # the daily dose must be printed as a daily dose (a %NRV header such as 'per 2 capsules' is not a daily dose)
+    dd = to_float(product.get("daily_dose"))
+    if dd is not None:
+        dose_rows = [ln for p in pages for ln in p["text"].splitlines() + [" ".join(r) for t in p["tables"] for r in t]
+                     if re.search(r"dosis diaria|daily dose|per day|por d[ií]a|al d[ií]a", ln, re.I)
+                     and not re.search(r"nrv|calculated|whole daily dose", ln, re.I)]
+        if not any(in_numbers(dd, numbers_in(ln)) for ln in dose_rows):
+            add("WARNING", "Product", f"Daily dose {fmt_num(dd)} is not printed as a daily dose in the TDS (it may come "
+                                      "from a %NRV header such as 'per 2 capsules') - confirm it or clear it")
     if re.search(r"(?<!\S)0+(?!\S)", clean(product.get("display_name"))):
         add("CRITICAL", "Product", "The name used in documents contains a stray '0' - remove it")
 
@@ -265,7 +281,8 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
     # --- product texts printed in the (English) documents must not be Spanish
     for key in FIELD_LABELS:
         val = clean(product.get(key))
-        hits = sorted({m.group(0).lower() for m in SPANISH_FIELD_RE.finditer(val)})
+        hits = sorted({m.group(0).lower() for m in SPANISH_FIELD_RE.finditer(val)}) or \
+            (["spanish wording"] if key not in ("name",) and looks_spanish(val) else [])
         if hits:
             add("WARNING", "Product", f"{FIELD_LABELS.get(key, key)} '{val[:80]}' looks Spanish ({', '.join(hits)}) - the "
                                       "documents are in English: use the English wording of the TDS, or translate it")
@@ -542,6 +559,12 @@ def how_to_fix(flag):
                 return {**loc(_LABEL_TO_KEY[label]), "action": "Write it in English (the English half of the TDS line "
                                                                "if there is one), e.g. 'Estuche folding 300 gramos' -> "
                                                                "'Folding carton 300 g'."}
+        if issue.startswith("Package unit"):
+            return {**loc("package_unit"), "action": "Type the dose unit (the same as 'Dose unit / dosage form', e.g. Capsule) - "
+                                                     "the quantity per package counts the units, not the bottle."}
+        if issue.startswith("Daily dose"):
+            return {**loc("daily_dose"), "action": "Type the number of units per day only if the TDS gives a daily dose; "
+                                                   "otherwise clear it."}
         if "stray '0'" in issue:
             return {**loc("display_name"), "action": "Remove the lone '0' from the name."}
     if where == "NRV":
