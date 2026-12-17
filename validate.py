@@ -6,7 +6,7 @@ Severity:  CRITICAL -> blocks generation (missing core data, unsupported values,
 import math
 import re
 
-from common import UNIT_TO_MG, clean, fmt_num, in_numbers, looks_spanish, norm, numbers_in, package_unit, same, to_float
+from common import english_from_tds, UNIT_TO_MG, clean, fmt_num, in_numbers, looks_spanish, norm, numbers_in, package_unit, same, to_float
 from extract import (CONTAINERS, PRODUCT_GROUPS, READONLY, SOLID_FORMS, _overlap, _tokens, build_rows, conflict, tds_tokens,
                      wording_in_tds)
 
@@ -189,7 +189,9 @@ def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolut
         """The printed name may only shorten / re-case the TDS name, never add words (also catches a stale name after
         the TDS name was corrected)."""
         d = clean(r.get("doc_name"))
-        if d and wording_in_tds(d, _tokens(r.get("name"))) < 1.0:
+        n = clean(r.get("name"))
+        allowed = _tokens(n) | _tokens(english_from_tds(n, pages))  # also the English half printed next to it in the TDS
+        if d and wording_in_tds(d, allowed) < 1.0:
             add("WARNING", where, f"Name printed in the documents ('{d}') has words that are not in the TDS name - check it")
         printed = d or clean(r.get("name"))
         if SPANISH_RE.search(printed) or looks_spanish(printed):  # live QA: the fallback model returned the Spanish half of 'ES // EN' lines

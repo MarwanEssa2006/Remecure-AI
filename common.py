@@ -1,4 +1,5 @@
 """Small helpers shared by every module."""
+import difflib
 import math
 import re
 
@@ -35,6 +36,8 @@ def to_float(v):
 
 
 def fmt_num(x):
+    if abs(x) >= 1e6:  # CFU counts as the TDS prints them: 3000000000 -> '3.00E+09'
+        return f"{x:.2E}"
     return f"{x:.4f}".rstrip("0").rstrip(".")
 
 
@@ -107,6 +110,11 @@ def weight_sentence(product, spaced_percent=False):
 def numbers_in(text):
     """All numbers in a text, trying both '1.500' = 1500 and 1.5 readings."""
     out = set()
+    for m in re.findall(r"\d+(?:[.,]\d+)?\s*[Ee]\s*[+\-]?\s*\d+", text):  # '3,00E+09 CFU'
+        try:
+            out.add(float(re.sub(r"\s", "", m).replace(",", ".")))
+        except ValueError:
+            pass
     for tok in re.findall(r"\d[\d.,]*\d|\d", text):
         variants = []
         if "," in tok and "." in tok:
@@ -139,7 +147,7 @@ def in_numbers(value, nums):
 # Supplier internal codes: '(2-CORDYCEPS.7)', '(6-AC.CELULOSA.102)r', '(6-AG.ESTEARATO.MG)', '(Red46/Red46)'.
 # Deliberately narrow so '(2.5%)', '(E-172)', '(5-MTHF)', '(Cel 102)' are never touched.
 # PDF text extraction sometimes inserts a space after the hyphen: '(6- AG.DIOXIDOSILICIO)'.
-_CODE_RE = re.compile(r"\s*\((?:\d+-\s?[A-Z][A-Z0-9]*(?:[.\-][A-Z0-9.,%]+)+|\d+-\s?[A-Z]{6,}|[A-Za-z]+\d+/[A-Za-z]+\d+)\)[a-z]?(?!\w)")
+_CODE_RE = re.compile(r"\s*\((?:\d+(?:\.\d+)?-\s?[A-Z0-9][A-Z0-9]*(?:[.\-][A-Z0-9.,%]+)+|\d+(?:\.\d+)?-\s?[A-Z]{6,}|[A-Za-z]+\d+/[A-Za-z]+\d+)\)[a-z]?(?!\w)")
 _FUNCTION_RE = re.compile(r"\s*\((?:[a-z\- ]*agent|sweeteners?|flavou?rings?|preservatives?|colou?rs?|emulsifiers?|"
                           r"antioxidants?|thickeners?|stabili[sz]ers?|acidity regulators?|humectants?)\)", re.I)
 _MARK_RE = re.compile(r"\s*\(\*+\)")
@@ -251,10 +259,30 @@ def english_from_tds(value, pages):
     return v
 
 
+def bilingual_english(text):
+    """Ingredient line 'ES // EN' or 'ES / EN' -> EN. The TDS always prints Spanish first; the split is taken where the
+    two halves are most alike (cognates: 'L-Taurina // L-Taurine', 'Cromo // Chromium'), so slashes inside a name
+    ('>50%/ (700 UI) polvo/ NATURAL VITAMIN E ...') do not cut it. A single '/' is split only when the halves are alike."""
+    s = clean(text)
+    letters = lambda t: re.sub(r"[^a-z]", "", t.lower())
+    best = None
+    for m in re.finditer(r"\s*(//?)\s*", s):
+        left, right = s[:m.start()].strip(), s[m.end():].strip()
+        if not re.search(r"[A-Za-z]{3}", left) or not re.search(r"[A-Za-z]{3}", right):
+            continue
+        r = difflib.SequenceMatcher(None, letters(left), letters(right)).ratio()
+        need = 0.2 if m.group(1) == "//" else 0.55
+        if r >= need and (best is None or r > best[0]):
+            best = (r, right)
+    return best[1] if best else s
+
+
 def document_name(name):
     """TDS ingredient name -> name printed in the COC / FPS: supplier codes, '(bulking agent)'-style function
     repeats (the function has its own column) and '(*)' markers removed; ALL-CAPS names put in sentence case."""
-    s = english_half(clean(name))  # 'Gluconato de Zinc // Zinc gluconate (5-GLUCONATO.ZN)' -> 'Zinc gluconate (...)'
+    s = bilingual_english(clean(name))  # 'L-Taurina // L-Taurine' -> 'L-Taurine' (split where the halves are alike)
+    s = english_half(s)  # 'Gluconato de Zinc // Zinc gluconate (5-GLUCONATO.ZN)' -> 'Zinc gluconate (...)'
+    s = re.sub(r"(?<=[A-Za-z])- (?=[a-z])|(?<=\b[LD])- (?=[A-Za-z])", "-", s)  # 'L- Carnitine', 'anti- caking'
     s = _CODE_RE.sub("", s)
     s = _FUNCTION_RE.sub("", s)
     s = _MARK_RE.sub("", s)

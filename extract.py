@@ -12,7 +12,7 @@ from collections import Counter
 
 import pandas as pd
 
-from common import clean, document_name, english_from_tds, english_half, fmt_num, looks_spanish, to_float
+from common import _FUNCTION_RE, clean, norm, document_name, english_from_tds, english_half, fmt_num, looks_spanish, to_float
 
 try:  # .env is optional
     from dotenv import load_dotenv
@@ -256,10 +256,10 @@ def call_llm(prompt_text, progress=None, notify=None):
     models = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
     last = None
     for model in models:
+        bad_json = 0
         for attempt in range(1, MAX_TRIES + 1):
             try:
                 raw = _generate(client, types, model, prompt, progress)
-                return parse_json(raw), raw, model
             except Exception as ex:
                 last = ex
                 if _is_auth_error(ex):
@@ -276,6 +276,17 @@ def call_llm(prompt_text, progress=None, notify=None):
                 say(f"'{model}' is busy ({_err_code(ex) or 'temporary error'}). Retrying in {wait:.0f}s "
                     f"(attempt {attempt + 1} of {MAX_TRIES})...")
                 time.sleep(wait)
+                continue
+            try:
+                return parse_json(raw), raw, model
+            except ValueError as ex:  # a broken / cut-off answer: ask again once, then the next model
+                last, bad_json = ex, bad_json + 1
+                if bad_json >= 2:
+                    say(f"'{model}' answered with broken JSON twice - trying the next model.")
+                    break
+                say(f"'{model}' answered with broken JSON - asking again...")
+    if isinstance(last, ValueError):
+        raise last
     raise RuntimeError(f"All Gemini models are busy or unavailable right now. Last error: {redact(last)}")
 
 
@@ -486,6 +497,64 @@ def english_text(value, pages):
     return english_from_tds(v, pages) if looks_spanish(v) else v
 
 
+def _close_parens(s):
+    """Drop a trailing '(' fragment cut off by the TDS cell ('... capsule ((Hydroxypropyl Methylcellulose and')."""
+    while s.count("(") > s.count(")") and "(" in s:
+        s = s[:s.rfind("(")].rstrip(" ,;")
+    return s
+
+
+def english_function(function, name, pages):
+    """'agente de carga' copied from the Spanish name -> 'bulking agent' from the English half of the same TDS line."""
+    f = re.sub(r"(?<=[A-Za-z])- (?=[a-z])", "-", clean(function).strip("() "))  # '(sweetener)', 'anti- caking agent'
+    if not f or f.lower() not in clean(name).lower() or not looks_spanish(clean(name)):
+        return f
+    n = clean(name)
+    eng = english_half(n) if english_half(n) != n else english_from_tds(n, pages)
+    m = _FUNCTION_RE.search(eng or "") or re.search(r"\)\s*\((cover)\)|\)\s*(cover)\)", eng or "", re.I)
+    if not m:
+        return f
+    return (m.group(0) if m.re is _FUNCTION_RE else next(g for g in m.groups() if g)).strip(" ()")
+
+
+def _same(a, b):
+    a, b = to_float(a), to_float(b)
+    return a is not None and b is not None and abs(a - b) <= 1e-9 * max(1.0, abs(a))
+
+
+def repair_parent_amounts(acts, subs, pages):
+    """The model sometimes gives an ingredient the amount (and limits) of its active compound
+    ('L-Carnitine tartrate 1500 mg' instead of 1530.61 mg). If the ingredient's own TDS formula row prints a
+    different first amount (mg/ut) and the copied amount further along the same row, the TDS amount is used."""
+    rows = [r for p in pages or [] for t in p.get("tables", []) for r in t if r and r[0]]
+    for a in acts:
+        kids = [s for s in subs if s["parent"] == a["name"] and _same(s["amount"], a["amount"])]
+        key = norm(a["name"])[:25]
+        if not kids or len(key) < 6:
+            continue
+        for r in rows:
+            if not norm(r[0]).startswith(key):
+                continue
+            nums = [to_float(c) for c in r[1:] if to_float(c) is not None]
+            if len(nums) >= 2 and not _same(nums[0], a["amount"]) and any(_same(n, a["amount"]) for n in nums[1:]):
+                if _same(a["min_amount"], kids[0]["min_amount"]) and _same(a["max_amount"], kids[0]["max_amount"]):
+                    a["min_amount"] = a["max_amount"] = None
+                a["amount"] = nums[0]
+            break
+
+
+def ingredient_doc_name(name, pages):
+    """Name printed in the documents: the English half of the TDS line, also when the model returned only the
+    Spanish half ('Maca Extracto Seco 4:1 (...)' -> 'Dry extract Maca ratio 4:1 (root of Lepidium Meyenii)')."""
+    n = clean(name)
+    if looks_spanish(english_half(n)):
+        e = english_from_tds(n, pages)
+        if e != n:
+            n = _close_parens(e)
+    n = re.sub(r"\(\((.*?)\)\s*cover\)", r"(\1)", n, flags=re.I)  # 'capsule ((HPMC and ...)cover)' -> 'capsule (HPMC and ...)'
+    return document_name(n)
+
+
 def _g(d, key):
     return d.get(key) if isinstance(d, dict) else None
 
@@ -559,21 +628,25 @@ def to_frames(data, all_pages, strip_formula=True):
     acts, subs, excs, micro, qc = [], [], [], [], []
     for i, a in enumerate(_objects(data.get("actives"), "actives", problems), start=1):
         pg, txt = ev(a.get("name"), a.get("page"))
-        acts.append({"row_id": f"A{i}", "name": a.get("name"), "doc_name": document_name(a.get("name")), "function": a.get("function"), "amount": a.get("amount"),
+        acts.append({"row_id": f"A{i}", "name": a.get("name"), "doc_name": ingredient_doc_name(a.get("name"), all_pages), "function": english_function(a.get("function"), a.get("name"), all_pages), "amount": a.get("amount"),
                      "unit": a.get("unit"), "amount_basis": a.get("basis") or "unknown", "nrv_percent": a.get("nrv"), "iu": a.get("iu"),
                      "min_amount": a.get("min"), "max_amount": a.get("max"), "page": pg, "source_text": txt,
                      "needs_review": bool(a.get("review")), "review_reason": a.get("review")})
         for j, s in enumerate(_objects(a.get("subs"), f"subs of {clean(a.get('name')) or i}", problems), start=1):
             spg, stxt = ev(s.get("name"), pg or a.get("page"))
             subs.append({"row_id": f"S{i}.{j}", "parent": a.get("name"), "name": s.get("name"),
-                         "doc_name": document_name(s.get("name")), "amount": s.get("amount"),
+                         "doc_name": ingredient_doc_name(s.get("name"), all_pages), "amount": s.get("amount"),
                          "unit": s.get("unit"), "standardization": s.get("std"), "min_amount": s.get("min"),
                          "max_amount": s.get("max"), "page": spg, "source_text": stxt})
     for i, e in enumerate(_objects(data.get("excipients"), "excipients", problems), start=1):
         pg, txt = ev(e.get("name"), e.get("page"))
-        excs.append({"row_id": f"E{i}", "name": e.get("name"), "doc_name": document_name(e.get("name")), "function": e.get("function"), "amount": e.get("amount"),
+        excs.append({"row_id": f"E{i}", "name": e.get("name"), "doc_name": ingredient_doc_name(e.get("name"), all_pages), "function": english_function(e.get("function"), e.get("name"), all_pages), "amount": e.get("amount"),
                      "unit": e.get("unit"), "amount_basis": e.get("basis") or "unknown", "page": pg, "source_text": txt,
                      "needs_review": bool(e.get("review")), "review_reason": e.get("review")})
+    repair_parent_amounts(acts, subs, all_pages)
+    parent_doc = {a["name"]: a["doc_name"] for a in acts}
+    subs = [s for s in subs if not (norm(s["doc_name"]) == norm(parent_doc.get(s["parent"])) and  # a copy of its own parent
+                                    _same(s["amount"], next((a["amount"] for a in acts if a["name"] == s["parent"]), None)))]
     for i, m in enumerate(_objects(data.get("micro"), "micro", problems), start=1):
         pg, txt = ev(m.get("name"), None)
         name = english_text(m.get("name"), all_pages)
