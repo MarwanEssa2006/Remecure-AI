@@ -110,6 +110,20 @@ def detect_conflicts(product, actives, subs, excs):
     return out
 
 
+def _loaded_version():
+    """Short fingerprint of THIS file as it was when the module was loaded (shown under Technical details, so a
+    stale module on the server can be seen)."""
+    import hashlib
+    try:
+        with open(__file__, "rb") as f:
+            return hashlib.sha1(f.read().replace(b"\r\n", b"\n")).hexdigest()[:7]
+    except OSError:
+        return "?"
+
+
+LOADED_VERSION = _loaded_version()
+
+
 def validate(product, actives, subs, excs, pages, conflicts, micro=None, resolutions=None, evidence=None):
     """conflicts: model + rule conflicts ({"id","field","description","origin"}); resolutions: {id: note} for the ones the
     reviewer resolved. evidence: product_evidence() of the reviewed product fields."""

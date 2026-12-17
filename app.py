@@ -70,6 +70,21 @@ TABS = {"Product": ["Core (COC + FPS)", "NRV (COC)", "FPS - general"],
 TECH_COLS = {"row_id": None, "page": None, "source_text": None, "needs_review": None, "review_reason": None}
 
 
+
+
+def _loaded_version():
+    """Short fingerprint of THIS file as it was when the module was loaded (shown under Technical details, so a
+    stale module on the server can be seen)."""
+    import hashlib
+    try:
+        with open(__file__, "rb") as f:
+            return hashlib.sha1(f.read().replace(b"\r\n", b"\n")).hexdigest()[:7]
+    except OSError:
+        return "?"
+
+
+LOADED_VERSION = _loaded_version()
+
 def load_templates(sidebar):
     ss = st.session_state
     for key, (label, paths) in TEMPLATES.items():
@@ -663,6 +678,9 @@ def main():
                         st.image(img, width="stretch")
 
     with st.expander("Technical details (for support)"):
+        import common as _c, extract as _e, validate as _v
+        st.caption(f"Code version: app {LOADED_VERSION} - extract {_e.LOADED_VERSION} - common {_c.LOADED_VERSION} - "
+                   f"validate {_v.LOADED_VERSION} - prompt v{_e.PROMPT_VERSION}")
         st.caption(f"File: {ex['file']} - pages sent to the reading service: {ex['sent']} of {len(ex['pages'])}"
                    + (f" - answered by {ex['model_used']}" if ex.get("model_used") else ""))
         for line in ex.get("log", []):

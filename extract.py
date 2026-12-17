@@ -40,6 +40,20 @@ FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemin
 MAX_TRIES = _env_number("GEMINI_MAX_TRIES", 3, int, 1, 10)  # attempts per model
 TIMEOUT_MS = int(_env_number("GEMINI_TIMEOUT_SEC", 90, float, 10, 600) * 1000)
 BACKOFF = [3, 8, 15]  # seconds to wait before attempt 2, 3, 4
+def _loaded_version():
+    """Short fingerprint of THIS file as it was when the module was loaded (shown under Technical details, so a
+    stale module on the server can be seen)."""
+    import hashlib
+    try:
+        with open(__file__, "rb") as f:
+            return hashlib.sha1(f.read().replace(b"\r\n", b"\n")).hexdigest()[:7]
+    except OSError:
+        return "?"
+
+
+LOADED_VERSION = _loaded_version()
+
+
 PROMPT_VERSION = "11"  # 11: conflicts = different values only (not rounding / column-header wording). 10: "iu" (International Units per unit, only when printed in an IU column)
 # Relative paths are anchored to the app folder, so the app behaves the same whatever folder it is started from.
 CACHE_DIR = os.path.join(APP_DIR, os.getenv("COC_CACHE_DIR", ".cache"))

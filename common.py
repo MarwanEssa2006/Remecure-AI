@@ -5,6 +5,20 @@ import re
 
 import pandas as pd
 
+def _loaded_version():
+    """Short fingerprint of THIS file as it was when the module was loaded (shown under Technical details, so a
+    stale module on the server can be seen)."""
+    import hashlib
+    try:
+        with open(__file__, "rb") as f:
+            return hashlib.sha1(f.read().replace(b"\r\n", b"\n")).hexdigest()[:7]
+    except OSError:
+        return "?"
+
+
+LOADED_VERSION = _loaded_version()
+
+
 UNIT_TO_MG = {"mg": 1.0, "g": 1000.0, "kg": 1e6, "mcg": 0.001, "µg": 0.001, "μg": 0.001, "ug": 0.001}
 
 
