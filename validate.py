@@ -556,15 +556,12 @@ def how_to_fix(flag):
         if "looks Spanish" in issue:
             label = issue.split(" '")[0]
             if label in _LABEL_TO_KEY:
-                return {**loc(_LABEL_TO_KEY[label]), "action": "Write it in English (the English half of the TDS line "
-                                                               "if there is one), e.g. 'Estuche folding 300 gramos' -> "
-                                                               "'Folding carton 300 g'."}
+                return {**loc(_LABEL_TO_KEY[label]), "action": "Write it in English."}
         if issue.startswith("Package unit"):
             return {**loc("package_unit"), "action": "Type the dose unit (the same as 'Dose unit / dosage form', e.g. Capsule) - "
                                                      "the quantity per package counts the units, not the bottle."}
         if issue.startswith("Daily dose"):
-            return {**loc("daily_dose"), "action": "Type the number of units per day only if the TDS gives a daily dose; "
-                                                   "otherwise clear it."}
+            return {**loc("daily_dose"), "action": "Keep it only if you know the daily dose."}
         if "stray '0'" in issue:
             return {**loc("display_name"), "action": "Remove the lone '0' from the name."}
     if where == "NRV":
@@ -576,12 +573,11 @@ def how_to_fix(flag):
         label = issue.split(" '")[0]
         if label in _LABEL_TO_KEY:
             k = _LABEL_TO_KEY[label]
-            act = ("Check the value against the TDS and correct it. If the TDS really does not print it, clear the box."
-                   if where == "Product evidence" else "Clear the box unless it is a company-approved specification.")
+            act = ("Check it against the TDS. If the TDS does not have it, clear the box."
+                   if where == "Product evidence" else "Clear it, unless it is a company-approved limit.")
             return {**loc(k), "action": act}
     if where == "Product" and issue.startswith("No weight tolerance"):
-        return {**loc("tolerance"), "action": "Type the ± tolerance printed for ONE unit in the TDS (e.g. 7.5), or leave it "
-                                              "empty if the TDS has none."}
+        return {**loc("tolerance"), "action": "Type it if the TDS has one (e.g. 7.5). Otherwise leave it empty."}
     if where == "Actives" and "No active" in issue:
         return {"location": "3. Review > table 'Active ingredients'", "field": None,
                 "action": "Add the active ingredients from the TDS formula table (+ button at the bottom of the table)."}
@@ -654,3 +650,94 @@ def how_to_fix(flag):
         return row(m.group(1), m.group(2), "name", "This ingredient contradicts the certificate. If the name is wrong, "
                                                    "correct it to the TDS wording; otherwise the certificate cannot be issued.")
     return {"location": where or "3. Review", "field": None, "action": "Check this point against the TDS and correct it."}
+
+
+# ----------------------------------------------------------------------------
+# Plain wording + one-click choices for the review page (the checks above are unchanged)
+# ----------------------------------------------------------------------------
+
+def plain_issue(flag):
+    """The issue in a short, plain sentence for the review page (the full text stays under 'Technical details')."""
+    where, issue = clean(flag.get("where")), clean(flag.get("issue"))
+    known = sorted((v for v in FIELD_LABELS.values() if issue.startswith(v + " ")), key=len)
+    label = known[-1] if known else issue.split(" '")[0]
+    label = re.sub(r"\s*\(.*?\)$", "", label)  # 'Leaflet (description or 'None')' -> 'Leaflet'
+    rules = [
+        (r" must be a positive number$", lambda m: f"{issue.split(' must')[0]} must be a number above 0."),
+        (r"tolerance belongs to another weight", lambda m: "This ± tolerance is for another weight in the TDS, not for one unit."),
+        (r"stray '0'", lambda m: "The name has a stray 0."),
+        (r"^Package unit", lambda m: "The documents would count bottles instead of capsules."),
+        (r"^Daily dose .* not printed as a daily dose", lambda m: "The TDS does not say how many to take per day."),
+        (r"TDS does not say what they are calculated for", lambda m: "Is the %NRV in the TDS for the whole day or for one unit?"),
+        (r"daily dose \(number of units per day\) is (missing|empty)", lambda m: "How many per day? The %NRV in the TDS is for the whole day."),
+        (r"looks Spanish", lambda m: f"{label if where == 'Product' else 'The name'} is in Spanish."),
+        (r"could not be located in the TDS - verify$", lambda m: f"{label} was not found in the TDS."),
+        (r"is not printed in the TDS\. Keep it only", lambda m: f"{label} limit is not in the TDS."),
+        (r"^No weight tolerance", lambda m: "The TDS gives no ± tolerance for one unit."),
+        (r"^Name is missing|^Parameter name is missing", lambda m: "The name is empty."),
+        (r"^Amount is missing", lambda m: "The amount is empty."),
+        (r"^Unit is missing", lambda m: "The unit is empty."),
+        (r"^Amount basis", lambda m: "Is this amount for one unit?"),
+        (r"^Function .* is not stated in the TDS", lambda m: "This function is not written in the TDS."),
+        (r"not printed in the TDS - assay limits", lambda m: "These limits are not in the TDS."),
+        (r"belong to another TDS line", lambda m: "These limits belong to another ingredient."),
+        (r"but not on the same row", lambda m: "These limits are in the TDS, but not on this ingredient's line."),
+        (r"^Parent", lambda m: "Its main ingredient is not in the list."),
+        (r"^Same name as a different", lambda m: "It is listed twice."),
+        (r"^(\d+) fixed declaration\(s\) of the template are not stated",
+         lambda m: f"{m.group(1)} template declaration(s) are not in the TDS - they will be left out."),
+        (r"^Analytical results were not provided", lambda m: "No lab results yet - the Result column will be empty."),
+        (r" is missing$", lambda m: f"{issue[:-len(' is missing')]} is empty."),
+        (r"same PDF row", lambda m: "The amount is not on this ingredient's line in the TDS."),
+        (r"does not appear anywhere in the TDS", lambda m: f"{issue.split(' does not')[0]} is not in the TDS."),
+        (r"could not be located in the PDF", lambda m: "Not found in the TDS - check the spelling."),
+        (r"words that are not in the TDS name", lambda m: "The printed name has words that are not in the TDS name."),
+        (r"^Model asked for review", lambda m: "The reading was not sure about this line."),
+        (r"^Limit is empty|^Specification is empty", lambda m: "The limit is empty."),
+        (r"^IU is not a positive number", lambda m: "IU must be a number above 0."),
+        (r"%NRV is not a number", lambda m: "%NRV must be a number."),
+        (r"no lab report reference", lambda m: "Add the lab report number for this result."),
+        (r"specification limit itself", lambda m: "This is the limit, not a measured result."),
+        (r"Certificate of Composition / Analysis", lambda m: "This file is a COC / FPS / COA, not the supplier's TDS."),
+        (r"^No active ingredients", lambda m: "There are no active ingredients."),
+        (r"^Ingredient looks", lambda m: "This ingredient goes against the hormone-free certificate."),
+        (r"^The TDS mentions", lambda m: "The TDS mentions pork."),
+        (r"^Gelatin of unstated origin", lambda m: "Gelatin source is not given - it could be pork."),
+    ]
+    for pat, fn in rules:
+        m = re.search(pat, issue)
+        if m:
+            return fn(m)
+    return issue
+
+
+def choices(flag, product):
+    """One-click answers for issues whose answer is a fixed choice: [(button label, [change, ...])], where a change is
+    ('field', key, value) for a product box or ('cell', column, value) for the table cell named by how_to_fix."""
+    issue = clean(flag.get("issue"))
+    form = clean(product.get("dosage_form")) or "Capsule"
+    if "TDS does not say what they are calculated for" in issue:
+        return [("For the whole day", [("field", "nrv_basis", "per_daily_dose")]),
+                ("For one unit", [("field", "nrv_basis", "per_unit")])]
+    if re.search(r"daily dose \(number of units per day\) is (missing|empty)", issue):
+        return [("The %NRV is for one unit", [("field", "nrv_basis", "per_unit")])]
+    if issue.startswith("Daily dose") and "not printed as a daily dose" in issue:
+        return [("Clear it - the TDS has none", [("field", "daily_dose", "")])]
+    if "tolerance belongs to another weight" in issue:
+        return [("Remove the tolerance", [("field", "tolerance", "")])]
+    if "stray '0'" in issue:
+        name = re.sub(r"(?<!\S)0+(?!\S)", "", clean(product.get("display_name")))
+        return [("Remove the 0", [("field", "display_name", re.sub(r"\s+", " ", name).strip())])]
+    if issue.startswith("Package unit"):
+        return [(f"Count {form.lower()}s", [("field", "package_unit", form)])]
+    if issue.startswith("Amount basis"):
+        return [("Yes, for one unit", [("cell", "amount_basis", "per_unit")])]
+    if re.match(r"^Function .* is not stated in the TDS", issue):
+        return [("Remove the function", [("cell", "function", "")])]
+    if issue.startswith("Limits") and ("not printed in the TDS" in issue or "another TDS line" in issue):
+        return [("Remove the limits", [("cell", "min_amount", ""), ("cell", "max_amount", "")])]
+    if issue == "IU is not a positive number" or (issue.startswith("IU ") and "does not appear" in issue):
+        return [("Remove the IU", [("cell", "iu", "")])]
+    if issue.startswith("%NRV ") and "does not appear" in issue:
+        return [("Remove the %NRV", [("cell", "nrv_percent", "")])]
+    return []

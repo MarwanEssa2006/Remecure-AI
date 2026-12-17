@@ -33,10 +33,11 @@ from declarations import (build_hormone_free, build_registration, hormone_free_c
                           registration_countries)
 from common import clean, fmt_num, nrv_per_unit, same, to_float
 from docx_utils import docx_to_pdf
-from extract import (APP_DIR, FALLBACK_MODELS, MAX_TRIES, MODEL, PRODUCT_GROUPS, PRODUCT_KEYS, QC_COLS, READONLY, cached_extract,
+from extract import (APP_DIR, clean_product_name, FALLBACK_MODELS, MAX_TRIES, MODEL, PRODUCT_GROUPS, PRODUCT_KEYS, QC_COLS, READONLY, cached_extract,
                      conflict, find_reg_footnote, get_api_key, pages_to_prompt, product_evidence, read_pdf, redact, select_pages,
                      to_frames)
-from validate import NO_RESULTS_WARNING, FIELD_LABELS, detect_conflicts, diff_frames, how_to_fix, validate, validate_coa
+from validate import (NO_RESULTS_WARNING, FIELD_LABELS, choices, detect_conflicts, diff_frames, how_to_fix, plain_issue, validate,
+                      validate_coa)
 from fps import build_fps
 
 BASIS_OPTIONS = ["per_unit", "per_daily_dose", "per_package", "unknown"]
@@ -226,6 +227,62 @@ def cell_inputs(h, tables, xid, rendered):
             slot.text_input(label, value=shown, key=wkey, on_change=_write_cell, args=(h["table"], rid, col, wkey))
 
 
+def _apply_choice(xid, changes, table=None, row_id=None):
+    """A choice button: set product boxes and / or the table cell(s) named by the issue."""
+    ss = st.session_state
+    for kind, key, value in changes:
+        if kind == "field":
+            ss[f"p_{key}_{xid}"] = value
+        elif table and row_id:
+            frame = ss["ex"]["frames"][table]
+            if key not in NUMERIC_CELLS:
+                frame[key] = frame[key].astype(object)
+            frame.loc[frame["row_id"] == row_id, key] = (to_float(value) if key in NUMERIC_CELLS else clean(value)) or None
+
+
+def _confirm(xid, issue_id):
+    """'This is correct' on an orange item: it leaves the list (it stays under Technical details)."""
+    st.session_state.setdefault(f"ok_{xid}", set()).add(issue_id)
+
+
+def _pick_conflict(xid, k, field, value):
+    """A conflict between two values printed in the TDS: use the chosen one and record it as the resolution."""
+    ss = st.session_state
+    ss[f"cfn_{k}"] = f"Checked the TDS: use '{value}'"
+    ss[f"cfo_{k}"] = True
+    key = (field or "").lower().split(".")[-1].strip()
+    key = {"product name": "name", "name": "name"}.get(key, key)
+    if key == "name":
+        ss[f"p_display_name_{xid}"] = clean_product_name(value)
+    elif f"p_{key}_{xid}" in ss:
+        ss[f"p_{key}_{xid}"] = value
+
+
+def _row_id(h, tables):
+    df = tables.get(h.get("table")) if h.get("table") else None
+    if df is None:
+        return None
+    name_col = "parameter" if h["table"] == "qc" else "name"
+    hits = [r for _, r in df.iterrows() if h["row"] in (clean(r.get(name_col)), clean(r.get("row_id")))]
+    return clean(hits[0].get("row_id")) if hits else None
+
+
+def issue_buttons(f, h, product, xid, tables, slot_key):
+    """One-click answers (fixed choices) and, for orange items, 'This is correct'."""
+    opts = choices(f, product)
+    orange = f["severity"] != "CRITICAL"
+    if not opts and not orange:
+        return
+    cols = st.columns(len(opts) + (1 if orange else 0) + 1)
+    rid = _row_id(h, tables)
+    for i, (label, changes) in enumerate(opts):
+        if any(c[0] == "cell" for c in changes) and not rid:
+            continue
+        cols[i].button(label, key=f"ch_{slot_key}_{i}", on_click=_apply_choice, args=(xid, changes, h.get("table"), rid))
+    if orange:
+        cols[len(opts)].button("This is correct", key=f"ok_{slot_key}", on_click=_confirm, args=(xid, f"{f['where']}|{f['issue']}"))
+
+
 def _write_coa(store, test_key, column, widget_key):
     store.setdefault(test_key, {"result": "", "reference": ""})[column] = clean(st.session_state.get(widget_key))
 
@@ -368,6 +425,10 @@ def main():
         with att_conf.container(border=True):
             origin = "read in the TDS" if c["origin"] == "model" else "values do not add up"
             title = st.empty()
+            two = list(dict.fromkeys(re.findall(r"'([^']{1,80})'", c["description"])))
+            if len(two) == 2 and not ss.get(f"cfo_{k}"):  # the TDS gives two values: pick one with a click
+                for col, v in zip(st.columns(3)[:2], two):
+                    col.button(f"Use '{v[:40]}'", key=f"pick_{k}_{v}", on_click=_pick_conflict, args=(xid, k, c["field"], v))
             note = st.text_input("Resolution (what you checked in the TDS and decided)", key=f"cfn_{k}")
             done = st.checkbox("Resolved", key=f"cfo_{k}")
             if done and clean(note):
@@ -375,9 +436,9 @@ def main():
                 title.markdown(f":green[**Conflict resolved - {md_safe(c['field'] or 'General')}**] ({origin}): "
                                f"{md_safe(c['description'])}")
             else:
-                title.markdown(f":red[**Conflict - {md_safe(c['field'] or 'General')}**] ({origin}): {md_safe(c['description'])}  \n"
-                               "**What to do:** correct the value so the conflict disappears, OR write below what you checked "
-                               "in the TDS and what you decided, then tick 'Resolved'.")
+                title.markdown(f":red[**Conflict - {md_safe(c['field'] or 'General')}**]: {md_safe(c['description'])}  \n"
+                               + ("**What to do:** pick the right one." if len(two) == 2 else
+                                  "**What to do:** write what you checked in the TDS, then tick 'Resolved'."))
                 if done:
                     st.warning("Write a resolution note to resolve this conflict.")
 
@@ -419,7 +480,9 @@ def main():
     hsf_crit = [f for f in hsf_flags if f["severity"] == "CRITICAL"]
 
     # ---- 'Needs your attention': every problem value with an input right under it
-    shown_warn = [f for f in warn if not f["issue"].startswith("Function not stated")]  # blank functions are normal
+    confirmed = ss.get(f"ok_{xid}", set())  # orange items the user marked 'This is correct'
+    shown_warn = [f for f in warn if not f["issue"].startswith("Function not stated")  # blank functions are normal
+                  and f"{f['where']}|{f['issue']}" not in confirmed]
     issues = [(f, how_to_fix(f), "") for f in crit if not f["where"].startswith("Conflict")]
     issues += [(f, how_to_fix(f), " (blocks the COA only)") for f in coa_crit]
     issues += [(f, how_to_fix(f), " (blocks the Hormones-Steroids Free Certificate only)") for f in hsf_crit]
@@ -431,8 +494,8 @@ def main():
     n_red = len(crit) + len(coa_crit) + len(hsf_crit)
     n_orange = len(shown_warn)
     if n_red or n_orange:
-        parts = ([f":red[**{n_red} to fix**] - these stop the documents"] if n_red else []) + \
-                ([f":orange[**{n_orange} to check**] - values that could not be confirmed in the TDS"] if n_orange else [])
+        parts = ([f":red[**{n_red} to fix**] - the documents wait for these"] if n_red else []) + \
+                ([f":orange[**{n_orange} to check**] - please look at these"] if n_orange else [])
         att_head.markdown("### Needs your attention\n" + "  \n".join(parts))
     else:
         att_head.markdown("### Needs your attention\n:green[**Nothing to fix.**] The data below can still be edited.")
@@ -442,7 +505,8 @@ def main():
         where = f["where"]
         subject = "" if where in ("Product", "Product evidence", "Heavy metals", "NRV", "Source document") else \
             f"{md_safe(where.split(': ', 1)[-1])} - "
-        return f":{colour}[**{subject}{md_safe(f['issue'])}**]{note}  \n**What to do:** {md_safe(h['action'])}"
+        what = "" if choices(f, product) else f"  \n{md_safe(h['action'])}"
+        return f":{colour}[**{subject}{md_safe(plain_issue(f))}**]{note}{what}"
 
     by_field = {}
     for f, h, note in issues:
@@ -450,8 +514,12 @@ def main():
             by_field.setdefault(h["field"], []).append((f, h, note))
     for key, slot in slots.items():
         items = by_field.get(key)
-        slot.markdown("  \n".join(message(*it) for it in items) if items else
-                      f":green[**{md_safe(FIELD_LABELS.get(key, key))}: fixed**]")
+        with slot.container():
+            if not items:
+                st.markdown(f":green[**{md_safe(FIELD_LABELS.get(key, key))}: done**]")
+            for j, (f, h, note) in enumerate(items or []):
+                st.markdown(message(f, h, note))
+                issue_buttons(f, h, product, xid, tables, f"f_{key}_{j}")
 
     rendered = set()
     for f, h, note in issues:
@@ -460,6 +528,7 @@ def main():
         box = att_cells if (h.get("table") or h.get("coa_test")) else att_other
         with box.container(border=True):
             st.markdown(message(f, h, note))
+            issue_buttons(f, h, product, xid, tables, hashlib.sha1(f"{f['where']}|{f['issue']}".encode()).hexdigest()[:10])
             if h.get("table"):
                 cell_inputs(h, tables, xid, rendered)
             elif h.get("coa_test"):
