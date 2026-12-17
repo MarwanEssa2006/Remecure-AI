@@ -282,6 +282,8 @@ def document_name(name):
     repeats (the function has its own column) and '(*)' markers removed; ALL-CAPS names put in sentence case."""
     s = bilingual_english(clean(name))  # 'L-Taurina // L-Taurine' -> 'L-Taurine' (split where the halves are alike)
     s = english_half(s)  # 'Gluconato de Zinc // Zinc gluconate (5-GLUCONATO.ZN)' -> 'Zinc gluconate (...)'
+    s = re.sub(r"\s*\(\d+(?:\.\d+)?-\s?[A-Z][A-Z0-9.\-,%]*$", "", s)  # code cut off by the TDS cell: '(5-BISGLICINATO.ZN28'
+    s = re.sub(r"^\d+(?:\.\d+)?-(?=[A-ZÁÉÍÓÚ]{5})", "", s)  # leading supplier code: '4-VITAMINA A ...', '6-MALTODEXTRINA ...'
     s = re.sub(r"(?<=[A-Za-z])- (?=[a-z])|(?<=\b[LD])- (?=[A-Za-z])", "-", s)  # 'L- Carnitine', 'anti- caking'
     s = _CODE_RE.sub("", s)
     s = _FUNCTION_RE.sub("", s)

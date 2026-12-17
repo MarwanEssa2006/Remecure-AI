@@ -40,7 +40,7 @@ FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemin
 MAX_TRIES = _env_number("GEMINI_MAX_TRIES", 3, int, 1, 10)  # attempts per model
 TIMEOUT_MS = int(_env_number("GEMINI_TIMEOUT_SEC", 90, float, 10, 600) * 1000)
 BACKOFF = [3, 8, 15]  # seconds to wait before attempt 2, 3, 4
-PROMPT_VERSION = "10"  # 10: "iu" (International Units per unit, only when printed in an IU column)
+PROMPT_VERSION = "11"  # 11: conflicts = different values only (not rounding / column-header wording). 10: "iu" (International Units per unit, only when printed in an IU column)
 # Relative paths are anchored to the app folder, so the app behaves the same whatever folder it is started from.
 CACHE_DIR = os.path.join(APP_DIR, os.getenv("COC_CACHE_DIR", ".cache"))
 
@@ -162,7 +162,7 @@ ABSOLUTE RULES
 - "dosage_form" = the DOSE unit the composition table is expressed per (Capsule, Tablet, Sachet, Drop, mL...): read it from the column header ("mg/caps", "mg/drop", "mg/sachet"...). "package_unit" = what "quantity_per_package" counts (Capsule, Sachet, Bottle, Vial...). They are the same for capsules/tablets/sachets, but for a liquid in a bottle the dose unit is e.g. "Drop" and the package unit is "Bottle" with quantity_per_package = number of bottles.
 - "unit_weight_value" = weight of ONE dose unit (the composition TOTAL per dose unit). "weight_tolerance_percent" ONLY if the TDS prints a ± tolerance for that same weight. A tolerance printed for a different weight (e.g. the fill weight of a whole bottle "8745,00 ± 7,5%" while the dose unit is a drop) does NOT apply -> null.
 - "name": the product name only. Ignore stray cells next to it (such as a lone "0").
-- Report contradictions between pages in "conflicts".
+- Report contradictions between pages in "conflicts": two different VALUES for the same thing (name, amount, quantity, weight, dose). Do NOT report the same number printed with more or fewer decimals (673.36 vs 673.3614), or the wording of a column header (e.g. "mg/sachet" in a capsule TDS) - those are not contradictions.
 - "micro": microbiological specification lines. Write limits in English like "Not more than 10^6 cfu/g" (use the superscript digit, e.g. 10⁶) or "Should be absent in 25 g". Unit "ufc" means cfu.
 - "qc": quality-control / physical-chemical parameters with their SPECIFICATION exactly as printed (e.g. disintegration time "Capsules (G, G-B, HPMC) < 30 min", capsule size "00 caps- 23,04 ± 0,5 mm", uniformity of mass), and the method code if printed. These are specification limits, NEVER analytical results. Do not repeat the organoleptic or microbiological lines here.
 - "heavy_metals": only if the TDS prints numeric limits (e.g. "Not more than 3 ppm"); otherwise null. A general statement such as "complies with Regulation 2023/915" is NOT a limit -> null. Never use legal or typical default limits.
@@ -541,6 +541,22 @@ def repair_parent_amounts(acts, subs, pages):
                     a["min_amount"] = a["max_amount"] = None
                 a["amount"] = nums[0]
             break
+    # limits the model put on the ingredient that the TDS prints on its active compound's own line
+    # (OceanGlow: 'Zinc gluconate 77.64 mg, 8 - 14.5' while the TDS row is 'Zinc // Zinc 10,00 8,00 14,50')
+    for a in acts:
+        lo, hi = a.get("min_amount"), a.get("max_amount")
+        if to_float(lo) is None or to_float(hi) is None:
+            continue
+        for k in [s for s in subs if s["parent"] == a["name"] and to_float(s.get("min_amount")) is None]:
+            key = norm(k["name"])[:20]
+            hit = next((r for r in rows if len(key) >= 3 and norm(r[0]).startswith(key)
+                        and [n for n in (to_float(c) for c in r[1:]) if n is not None][:3] and
+                        all(any(_same(v, n) for n in (to_float(c) for c in r[1:]) if n is not None)
+                            for v in (k["amount"], lo, hi))), None)
+            if hit:
+                k["min_amount"], k["max_amount"] = lo, hi
+                a["min_amount"] = a["max_amount"] = None
+                break
 
 
 def ingredient_doc_name(name, pages):
@@ -661,9 +677,21 @@ def to_frames(data, all_pages, strip_formula=True):
     frames = {"actives": pd.DataFrame(acts, columns=ACT_COLS), "subs": pd.DataFrame(subs, columns=SUB_COLS),
               "excipients": pd.DataFrame(excs, columns=EXC_COLS), "micro": pd.DataFrame(micro, columns=MICRO_COLS),
               "qc": pd.DataFrame(qc, columns=QC_COLS)}
-    conflicts = [conflict(c.get("field"), c.get("note"), "model") for c in _objects(data.get("conflicts"), "conflicts", problems)]
+    conflicts = [conflict(c.get("field"), c.get("note"), "model") for c in _objects(data.get("conflicts"), "conflicts", problems)
+                 if not only_rounding(c.get("note"))]
     conflicts += [conflict("Model answer", msg, "model") for msg in problems]
     return product, frames, conflicts
+
+
+def only_rounding(note):
+    """A 'conflict' between two printings of the same number ('673.36 mg' vs '673.3614 mg') is not a conflict."""
+    vals = re.findall(r"(?<![\w.,])(\d+[.,]\d+|\d+)\s*(?:mg|g|mcg|µg|ug|kg|ml|iu|ui|%|cfu|ufc)\b", clean(note), re.I)
+    if len(vals) != 2 or not all(re.search(r"[.,]", v) for v in vals):  # both printed with decimals ('673.36' / '673.3614')
+        return False
+    a, b = sorted(vals, key=lambda v: len(re.split(r"[.,]", v)[-1]) if re.search(r"[.,]", v) else 0)
+    dec = len(re.split(r"[.,]", a)[-1]) if re.search(r"[.,]", a) else 0
+    fa, fb = to_float(a), to_float(b)
+    return fa is not None and fb is not None and fa != fb and abs(fa - fb) < 0.5 * 10 ** -dec
 
 
 def conflict(field, description, origin):
