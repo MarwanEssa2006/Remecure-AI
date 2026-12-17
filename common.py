@@ -259,21 +259,33 @@ def english_from_tds(value, pages):
     return v
 
 
+def _word_match(a, b):
+    """Word-by-word likeness, any order ('Hialuronato sódico' ~ 'Sodium hyaluronate')."""
+    wa, wb = re.findall(r"[a-záéíóúñ]{3,}", a.lower()), re.findall(r"[a-záéíóúñ]{3,}", b.lower())
+    if not wa or not wb:
+        return 0.0
+    return sum(max(difflib.SequenceMatcher(None, x, y).ratio() for y in wb) for x in wa) / len(wa)
+
+
 def bilingual_english(text):
     """Ingredient line 'ES // EN' or 'ES / EN' -> EN. The TDS always prints Spanish first; the split is taken where the
     two halves are most alike (cognates: 'L-Taurina // L-Taurine', 'Cromo // Chromium'), so slashes inside a name
     ('>50%/ (700 UI) polvo/ NATURAL VITAMIN E ...') do not cut it. A single '/' is split only when the halves are alike."""
-    s = clean(text)
+    s = _CODE_RE.sub("", clean(text))  # supplier codes are not part of either half
     letters = lambda t: re.sub(r"[^a-z]", "", t.lower())
     best = None
     for m in re.finditer(r"\s*(//?)\s*", s):
         left, right = s[:m.start()].strip(), s[m.end():].strip()
         if not re.search(r"[A-Za-z]{3}", left) or not re.search(r"[A-Za-z]{3}", right):
             continue
-        r = difflib.SequenceMatcher(None, letters(left), letters(right)).ratio()
-        need = 0.2 if m.group(1) == "//" else 0.55
-        if r >= need and (best is None or r > best[0]):
-            best = (r, right)
+        la, lb = len(letters(left)), len(letters(right))
+        if min(la, lb) < 0.5 * max(la, lb):  # 'Zinc citrate / Zinc', '... polvo/ ... / 700 IU POWDER': not a translation
+            continue
+        r = max(difflib.SequenceMatcher(None, letters(left), letters(right)).ratio(), _word_match(left, right))
+        need = 0.2 if m.group(1) == "//" else 0.65
+        score = r * min(la, lb) / max(la, lb)  # prefer the split with halves of similar length
+        if r >= need and (best is None or score > best[0]):
+            best = (score, right)
     return best[1] if best else s
 
 
